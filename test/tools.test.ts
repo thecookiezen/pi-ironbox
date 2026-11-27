@@ -1,14 +1,18 @@
-// Exercise Gondolin's registered find and read tools against real mount providers, without booting a VM.
+// Exercise Gondolin's registered tools against real mount providers and a simulated guest disk, without booting a VM.
 
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { type VirtualProvider, VM } from "@earendil-works/gondolin";
+import { VM } from "@earendil-works/gondolin";
 import type {
+	BeforeAgentStartEvent,
+	BeforeAgentStartEventResult,
 	ExtensionAPI,
+	ExtensionCommandContext,
 	ExtensionContext,
 	ExtensionHandler,
 	ExtensionToolContext,
+	RegisteredCommand,
 	ToolDefinition,
 	UserBashEvent,
 	UserBashEventResult,
@@ -16,14 +20,32 @@ import type {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import gondolinExtension from "../src/index.ts";
 
-describe("Gondolin find and read routing", () => {
+const OVERLAY_TARGET = "/root/.m2/repository";
+const LOWER_MOUNT = "/run/pi-ironbox/lower/maven-cache/0";
+const MOUNT_COMMAND = `exec:/bin/mount -t overlay overlay -o lowerdir=${LOWER_MOUNT},upperdir=/var/lib/pi-ironbox/overlays/maven-cache/upper,workdir=/var/lib/pi-ironbox/overlays/maven-cache/work -- ${OVERLAY_TARGET}`;
+const OVERLAYFS_PROBE =
+	"exec:/bin/sh -c set -eu\n/sbin/modprobe overlay > /dev/null 2>&1 || true\ngrep -qw overlay /proc/filesystems";
+
+describe("Gondolin tool routing and lifecycle", () => {
 	let root: string;
 	let workspace: string;
 	let reference: string;
+	let repository: string;
 	let tools: Map<string, ToolDefinition>;
+	let command: Omit<RegisteredCommand, "sourceInfo">;
+	let beforeAgentStart: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>;
 	let userBash: ExtensionHandler<UserBashEvent, UserBashEventResult>;
+	let sessionShutdown: (event: unknown, ctx: ExtensionContext) => Promise<void>;
 	let shellCwds: (string | undefined)[];
 	let shellEnvs: (Record<string, string> | undefined)[];
+	/** Every guest interaction in order: `exec:<argv>`, `fs:<operation> <path>`, `vfs:<path>`, or `close`. */
+	let timeline: string[];
+	let execResults:
+		| ((command: string[]) => { exitCode: number; stdout?: string; stderr?: string } | undefined)
+		| undefined;
+	/** Paths below these roots behave like the guest's own disk, exactly as overlay targets do. */
+	let guestRoots: string[];
+	let guestFiles: Map<string, string>;
 
 	beforeEach(async () => {
 		root = await mkdtemp(path.join(tmpdir(), "pi-ironbox-tools-"));
@@ -38,57 +60,116 @@ describe("Gondolin find and read routing", () => {
 		vi.spyOn(process, "cwd").mockReturnValue(workspace);
 		shellCwds = [];
 		shellEnvs = [];
+		timeline = [];
+		execResults = undefined;
+		guestRoots = [];
+		guestFiles = new Map();
 		vi.spyOn(VM, "create").mockImplementation(async (options) => {
 			const mounts = options?.vfs?.mounts ?? {};
-			function mounted(filePath: string): { provider: VirtualProvider; relative: string } {
+			const isGuestPath = (filePath: string) =>
+				guestRoots.some((guestRoot) => filePath === guestRoot || filePath.startsWith(`${guestRoot}/`));
+			const isGuestDirectory = (filePath: string) =>
+				filePath === "/" ||
+				guestRoots.includes(filePath) ||
+				[...guestRoots, ...guestFiles.keys()].some((known) => known.startsWith(`${filePath}/`));
+			const guestStat = (filePath: string) => {
+				const content = guestFiles.get(filePath);
+				if (content !== undefined) {
+					return { isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false, size: content.length };
+				}
+				if (isGuestDirectory(filePath)) {
+					return { isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false, size: 0 };
+				}
+				throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${filePath}'`), { code: "ENOENT" });
+			};
+			// Like Gondolin, VFS mounts are served by host providers; overlay targets are left to the guest disk.
+			async function resolve(filePath: string, operation: string) {
+				timeline.push(`fs:${operation} ${filePath}`);
 				const mount = Object.keys(mounts).find((prefix) => filePath === prefix || filePath.startsWith(`${prefix}/`));
-				if (!mount) throw new Error(`Unmounted guest path: ${filePath}`);
-				return { provider: mounts[mount], relative: filePath.slice(mount.length) || "/" };
+				if (mount) {
+					timeline.push(`vfs:${filePath}`);
+					return { provider: mounts[mount], relative: filePath.slice(mount.length) || "/" };
+				}
+				if (!isGuestPath(filePath)) throw new Error(`Unmounted guest path: ${filePath}`);
+				return undefined;
 			}
-			// Only the VM surface used by find, read, and the startup shell probe is needed by this fixture.
+			// Only the VM surface used by the tools and the startup commands is needed by this fixture.
 			return {
 				id: "test-vm",
-				exec: (_args: string[], options?: { cwd?: string; env?: Record<string, string> }) => {
+				exec: (command: string[], options?: { cwd?: string; env?: Record<string, string> }) => {
+					timeline.push(`exec:${command.join(" ")}`);
 					shellCwds.push(options?.cwd);
 					shellEnvs.push(options?.env);
-					return Object.assign(Promise.resolve({ stdout: "/bin/sh", exitCode: 0 }), {
-						output: async function* () {},
-					});
+					const failure = execResults?.(command);
+					const shellProbe = command.at(-1) === "command -v bash || true";
+					return Object.assign(
+						Promise.resolve({
+							exitCode: failure?.exitCode ?? 0,
+							stdout: failure?.stdout ?? (shellProbe ? "/bin/sh" : ""),
+							stderr: failure?.stderr ?? "",
+						}),
+						{ output: async function* () {} },
+					);
+				},
+				close: async () => {
+					timeline.push("close");
 				},
 				fs: {
 					async access(filePath: string) {
-						const { provider, relative } = mounted(filePath);
-						await provider.stat(relative);
+						const target = await resolve(filePath, "access");
+						if (target) {
+							await target.provider.stat(target.relative);
+							return;
+						}
+						guestStat(filePath);
 					},
 					async stat(filePath: string) {
-						const { provider, relative } = mounted(filePath);
-						return provider.stat(relative);
+						const target = await resolve(filePath, "stat");
+						return target ? target.provider.stat(target.relative) : guestStat(filePath);
 					},
 					async listDir(filePath: string) {
-						const { provider, relative } = mounted(filePath);
-						return provider.readdir(relative);
+						const target = await resolve(filePath, "listDir");
+						if (target) return target.provider.readdir(target.relative);
+						if (!isGuestDirectory(filePath)) throw new Error(`Not a directory: ${filePath}`);
+						const prefix = `${filePath}/`;
+						return [
+							...new Set(
+								[...guestRoots, ...guestFiles.keys()]
+									.filter((known) => known.startsWith(prefix))
+									.map((known) => known.slice(prefix.length).split("/")[0]),
+							),
+						].sort();
 					},
 					async readFile(filePath: string, options?: { encoding?: BufferEncoding }) {
-						const { provider, relative } = mounted(filePath);
-						const handle = await provider.open(relative, "r");
-						try {
-							return await handle.readFile(options);
-						} finally {
-							await handle.close();
+						const target = await resolve(filePath, "readFile");
+						if (target) {
+							const handle = await target.provider.open(target.relative, "r");
+							try {
+								return await handle.readFile(options);
+							} finally {
+								await handle.close();
+							}
 						}
+						const content = guestFiles.get(filePath);
+						if (content === undefined) throw Object.assign(new Error(`ENOENT: '${filePath}'`), { code: "ENOENT" });
+						return options?.encoding ? content : Buffer.from(content);
 					},
 					async mkdir(filePath: string, options?: { recursive?: boolean }) {
-						const { provider, relative } = mounted(filePath);
-						return provider.mkdir(relative, options);
+						const target = await resolve(filePath, "mkdir");
+						if (target) return target.provider.mkdir(target.relative, options);
 					},
 					async writeFile(filePath: string, content: string) {
-						const { provider, relative } = mounted(filePath);
-						const handle = await provider.open(relative, "w");
-						try {
-							await handle.write(Buffer.from(content), 0, Buffer.byteLength(content), 0);
-						} finally {
-							await handle.close();
+						const target = await resolve(filePath, "writeFile");
+						if (target) {
+							const handle = await target.provider.open(target.relative, "w");
+							try {
+								await handle.write(Buffer.from(content), 0, Buffer.byteLength(content), 0);
+							} finally {
+								await handle.close();
+							}
+							return;
 						}
+						guestFiles.set(filePath, content);
 					},
 				},
 			} as unknown as VM;
@@ -98,10 +179,18 @@ describe("Gondolin find and read routing", () => {
 			registerTool: (tool: ToolDefinition) => {
 				tools.set(tool.name, tool);
 			},
-			registerCommand: vi.fn(),
+			registerCommand: (name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
+				command = { name, ...options };
+			},
 			on: (event: string, handler: unknown) => {
 				// The registration name decides the handler's event and result types.
 				if (event === "user_bash") userBash = handler as ExtensionHandler<UserBashEvent, UserBashEventResult>;
+				if (event === "before_agent_start") {
+					beforeAgentStart = handler as ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>;
+				}
+				if (event === "session_shutdown") {
+					sessionShutdown = handler as (event: unknown, ctx: ExtensionContext) => Promise<void>;
+				}
 				return () => {};
 			},
 		} as unknown as ExtensionAPI);
@@ -118,6 +207,24 @@ describe("Gondolin find and read routing", () => {
 		return tools
 			.get(name)!
 			.execute("test-call", params, signal, undefined, undefined as unknown as ExtensionToolContext);
+	}
+
+	const context = () =>
+		({
+			ui: { notify: vi.fn(), setStatus: vi.fn(), theme: { fg: (_color: string, text: string) => text } },
+		}) as unknown as ExtensionContext;
+
+	/** Configures one overlay over a host repository and seeds the simulated guest disk with its merged view. */
+	async function configureOverlay(guestPath = OVERLAY_TARGET) {
+		repository = path.join(root, ".m2", "repository");
+		await mkdir(path.join(repository, "org", "example"), { recursive: true });
+		await writeFile(path.join(repository, "org", "example", "lib.jar"), "artifact");
+		await writeFile(
+			path.join(root, "gondolin.json"),
+			JSON.stringify({ overlays: [{ name: "maven-cache", lowerPaths: [repository], guestPath }] }),
+		);
+		guestRoots = [guestPath];
+		guestFiles.set(path.posix.join(guestPath, "org", "example", "lib.jar"), "artifact");
 	}
 
 	it.each([undefined, "src", "/workspace/src"])(
@@ -268,5 +375,145 @@ describe("Gondolin find and read routing", () => {
 
 	it("honors cancellation before walking", async () => {
 		await expect(execute("find", { pattern: "*" }, AbortSignal.abort())).rejects.toThrow("Operation aborted");
+	});
+
+	it("registers only the lower layer as a VFS mount and prepares overlays before tools run", async () => {
+		await configureOverlay();
+		const result = await execute("read", { path: `${OVERLAY_TARGET}/org/example/lib.jar` });
+		expect(result.content).toEqual([{ type: "text", text: "artifact" }]);
+		const mounts = vi.mocked(VM.create).mock.calls[0][0]?.vfs?.mounts ?? {};
+		expect(Object.keys(mounts)).toEqual(["/workspace", LOWER_MOUNT]);
+		expect(mounts[LOWER_MOUNT].readonly).toBe(true);
+		expect((await mounts[LOWER_MOUNT].stat("/org/example/lib.jar")).isFile()).toBe(true);
+		// The merged target is a guest path: nothing under it or under the internal lower mount reaches a host provider.
+		expect(
+			timeline.filter((entry) => entry.startsWith("vfs:/root") || entry.startsWith("vfs:/run/pi-ironbox")),
+		).toEqual([]);
+		// OverlayFS is checked first, the overlay is mounted, and only then do tools touch the target.
+		const mounted = timeline.indexOf(MOUNT_COMMAND);
+		expect(mounted).toBeGreaterThan(timeline.indexOf(OVERLAYFS_PROBE));
+		expect(mounted).toBeLessThan(timeline.indexOf(`fs:readFile ${OVERLAY_TARGET}/org/example/lib.jar`));
+		expect(timeline.indexOf("exec:/bin/sh -lc command -v bash || true")).toBeGreaterThan(mounted);
+	});
+
+	it("serves read, write, edit, ls, find, grep, and bash from one guest view of the overlay", async () => {
+		await configureOverlay();
+		await execute("ls", { path: OVERLAY_TARGET });
+		expect(timeline).toContain(`fs:listDir ${OVERLAY_TARGET}`);
+
+		const find = await execute("find", { pattern: "*.jar", path: OVERLAY_TARGET });
+		expect(find.content).toEqual([{ type: "text", text: `${OVERLAY_TARGET}/org/example/lib.jar` }]);
+		const grep = await execute("grep", { pattern: "artifact", path: OVERLAY_TARGET });
+		expect(grep.content).toEqual([{ type: "text", text: "org/example/lib.jar:1: artifact" }]);
+
+		await execute("write", { path: `${OVERLAY_TARGET}/NEW.txt`, content: "guest-only" });
+		await execute("edit", { path: `${OVERLAY_TARGET}/NEW.txt`, edits: [{ oldText: "guest-only", newText: "edited" }] });
+		const read = await execute("read", { path: `${OVERLAY_TARGET}/NEW.txt` });
+		expect(read.content).toEqual([{ type: "text", text: "edited" }]);
+		await execute("ls", { path: OVERLAY_TARGET });
+		expect(timeline).toContain(`fs:writeFile ${OVERLAY_TARGET}/NEW.txt`);
+
+		// Shell commands see the same guest path; nothing is rewritten to a host or workspace path.
+		await execute("bash", { command: `cat ${OVERLAY_TARGET}/NEW.txt` });
+		expect(timeline).toContain(`exec:/bin/sh -lc cat ${OVERLAY_TARGET}/NEW.txt`);
+		expect(timeline.filter((entry) => entry.startsWith("vfs:/root"))).toEqual([]);
+		// Guest writes never reach the host directory behind the lower layer.
+		expect(await readdir(repository)).toEqual(["org"]);
+	});
+
+	it("closes the VM and fails startup instead of publishing it when an overlay cannot be mounted", async () => {
+		await configureOverlay();
+		execResults = (command) =>
+			command[0] === "/bin/mount"
+				? { exitCode: 32, stdout: "", stderr: `mount: ${OVERLAY_TARGET}: wrong fs type, bad option` }
+				: undefined;
+		await expect(execute("read", { path: `${OVERLAY_TARGET}/org/example/lib.jar` })).rejects.toThrow(
+			`Overlay "maven-cache": could not mount the overlay at ${OVERLAY_TARGET} (exit 32): mount: ${OVERLAY_TARGET}: wrong fs type, bad option`,
+		);
+		expect(timeline.filter((entry) => entry === "close")).toHaveLength(1);
+		expect(timeline.filter((entry) => entry.startsWith("fs:"))).toEqual([]);
+
+		// The failed VM is not reused: the next call starts a fresh one, which succeeds once the fault is gone.
+		execResults = undefined;
+		const result = await execute("read", { path: `${OVERLAY_TARGET}/org/example/lib.jar` });
+		expect(result.content).toEqual([{ type: "text", text: "artifact" }]);
+		expect(VM.create).toHaveBeenCalledTimes(2);
+		expect(timeline.filter((entry) => entry === MOUNT_COMMAND)).toHaveLength(2);
+	});
+
+	it("reports unsupported OverlayFS, closes the VM, and changes nothing else", async () => {
+		await configureOverlay();
+		execResults = (command) => (command[0] === "/bin/sh" ? { exitCode: 1, stdout: "", stderr: "" } : undefined);
+		await expect(execute("read", { path: OVERLAY_TARGET })).rejects.toThrow(
+			"OverlayFS is not available in the Gondolin guest: overlay is missing from /proc/filesystems after modprobe",
+		);
+		expect(timeline.filter((entry) => entry.startsWith("exec:") || entry === "close")).toEqual([
+			OVERLAYFS_PROBE,
+			"close",
+		]);
+	});
+
+	it("closes the VM on shutdown and prepares the overlays again for the next session", async () => {
+		await configureOverlay();
+		await execute("write", { path: `${OVERLAY_TARGET}/NEW.txt`, content: "guest-only" });
+		await sessionShutdown(undefined, context());
+		expect(timeline.filter((entry) => entry === "close")).toHaveLength(1);
+		// The root disk with the upper layer is gone with the VM; the next session mounts the overlay afresh.
+		guestFiles.delete(`${OVERLAY_TARGET}/NEW.txt`);
+		await expect(execute("read", { path: `${OVERLAY_TARGET}/NEW.txt` })).rejects.toMatchObject({ code: "ENOENT" });
+		expect(timeline.filter((entry) => entry === MOUNT_COMMAND)).toHaveLength(2);
+	});
+
+	it("keeps overlay targets that resemble host paths out of the writable workspace alias", async () => {
+		const guestPath = `${workspace}/.guest-cache`;
+		await configureOverlay(guestPath);
+		guestFiles.set(`${guestPath}/artifact.txt`, "from the overlay");
+		const result = await execute("read", { path: `${guestPath}/artifact.txt` });
+		expect(result.content).toEqual([{ type: "text", text: "from the overlay" }]);
+		const find = await execute("find", { pattern: "*.txt", path: guestPath });
+		expect(find.content).toEqual([{ type: "text", text: `${guestPath}/artifact.txt` }]);
+		expect(timeline).toContain(`fs:readFile ${guestPath}/artifact.txt`);
+		expect(timeline).not.toContain("vfs:/workspace/.guest-cache/artifact.txt");
+	});
+
+	it("lists overlays with their sources and write semantics in /gondolin", async () => {
+		await configureOverlay();
+		const ctx = context();
+		await command.handler("", ctx as unknown as ExtensionCommandContext);
+		const text = vi.mocked(ctx.ui.notify).mock.calls.at(-1)?.[0] ?? "";
+		expect(text).toContain(
+			`Overlay maven-cache: ${OVERLAY_TARGET} ← read-only host ${await realpath(repository)}; writes are guest-only and discarded on shutdown or /reload`,
+		);
+		expect(text).toContain(
+			"Overlay sources are readable by the agent; read-only prevents host changes, not disclosure",
+		);
+	});
+
+	it("describes overlay paths and write semantics in the system prompt", async () => {
+		await configureOverlay();
+		const result = await beforeAgentStart(
+			{
+				type: "before_agent_start",
+				systemPrompt: `Current working directory: ${workspace}`,
+			} as unknown as BeforeAgentStartEvent,
+			context(),
+		);
+		expect(result?.systemPrompt).toContain("Overlay mounts in the Gondolin VM");
+		expect(result?.systemPrompt).toContain(`- ${OVERLAY_TARGET} ← ${await realpath(repository)}`);
+		expect(result?.systemPrompt).toContain("discarded when the VM stops; host files are never changed");
+	});
+
+	it("keeps /gondolin and the system prompt free of overlay text when none is configured", async () => {
+		const ctx = context();
+		await command.handler("", ctx as unknown as ExtensionCommandContext);
+		expect(vi.mocked(ctx.ui.notify).mock.calls.at(-1)?.[0]).not.toContain("Overlay");
+		const result = await beforeAgentStart(
+			{
+				type: "before_agent_start",
+				systemPrompt: `Current working directory: ${workspace}`,
+			} as unknown as BeforeAgentStartEvent,
+			context(),
+		);
+		expect(result?.systemPrompt).not.toContain("Overlay mounts");
 	});
 });

@@ -1,7 +1,8 @@
 /**
  * Route Pi's tools and shell commands through a Gondolin micro-VM.
  * The host working directory is writable at /workspace; additional mounts
- * from the global gondolin.json configuration are read-only.
+ * from the global gondolin.json configuration are read-only, and overlays
+ * expose host directories through writable views whose changes stay in the VM.
  */
 
 import path from "node:path";
@@ -31,7 +32,8 @@ import {
 	type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
 
-import { GUEST_WORKSPACE, loadGondolinMounts } from "./mounts.ts";
+import { GUEST_WORKSPACE, loadGondolinMounts, type OverlayPlan } from "./mounts.ts";
+import { initializeOverlays } from "./overlays.ts";
 
 const DEFAULT_GREP_LIMIT = 100;
 const DEFAULT_FIND_LIMIT = 1000;
@@ -60,12 +62,15 @@ function hostPathToGuest(localCwd: string, hostPath: string): string {
 	return relativePath ? path.posix.join(GUEST_WORKSPACE, toPosix(relativePath)) : GUEST_WORKSPACE;
 }
 
-function toGuestPath(localCwd: string, inputPath: string, readOnlyPaths: readonly string[]): string {
+/**
+ * Map a tool input to a guest path. An absolute path on a configured mount or overlay target is already a
+ * guest path and must not be redirected to the writable workspace alias, even if it resembles a host path.
+ */
+function toGuestPath(localCwd: string, inputPath: string, guestMountPoints: readonly string[]): string {
 	const trimmed = stripAtPrefix(inputPath.trim());
 	if (!trimmed) return GUEST_WORKSPACE;
 	if (path.isAbsolute(trimmed)) {
-		// An absolute path on a configured mount must not be redirected to the writable workspace alias.
-		if (readOnlyPaths.some((root) => isInsideHostPath(root, trimmed))) {
+		if (guestMountPoints.some((root) => isInsideHostPath(root, trimmed))) {
 			return path.posix.resolve("/", toPosix(trimmed));
 		}
 		if (isInsideHostPath(localCwd, trimmed)) return hostPathToGuest(localCwd, trimmed);
@@ -374,6 +379,12 @@ function createGondolinBashOps(
 	};
 }
 
+/** One line per overlay for /gondolin: the target, its host sources, and what writes do. */
+function describeOverlay(overlay: OverlayPlan): string {
+	const sources = overlay.lowerLayers.map((layer) => layer.hostPath).join(", ");
+	return `Overlay ${overlay.name}: ${overlay.guestPath} ← read-only host ${sources}; writes are guest-only and discarded on shutdown or /reload`;
+}
+
 export default function (pi: ExtensionAPI) {
 	const localCwd = process.cwd();
 	const localRead = createReadTool(localCwd);
@@ -388,32 +399,50 @@ export default function (pi: ExtensionAPI) {
 	let vmStarting: Promise<VM> | undefined;
 	let shellPath = "/bin/sh";
 	let readOnlyPaths: string[] = [];
+	let overlays: OverlayPlan[] = [];
 	let rootfsSize: string | undefined;
-	const resolveGuestPath = (inputPath: string) => toGuestPath(localCwd, inputPath, readOnlyPaths);
+	const resolveGuestPath = (inputPath: string) =>
+		toGuestPath(localCwd, inputPath, [...readOnlyPaths, ...overlays.map((overlay) => overlay.guestPath)]);
 	const configPath = path.join(getAgentDir(), "gondolin.json");
 
 	async function startVm(ctx?: ExtensionContext): Promise<VM> {
 		ctx?.ui.setStatus("gondolin", ctx.ui.theme.fg("accent", `Gondolin: starting ${GUEST_WORKSPACE}`));
-		const configured = await loadGondolinMounts(localCwd, configPath);
-		const created = await VM.create({
-			sessionLabel: `pi ${path.basename(localCwd)}`,
-			rootfs: { mode: "cow", size: configured.rootfsSize },
-			// Build tools need scratch space beyond the default memory-backed /tmp capacity.
-			tmpfs: {},
-			env: { TMPDIR: "/tmp" },
-			vfs: { mounts: configured.mounts },
-		});
-		readOnlyPaths = configured.readOnlyPaths;
-		rootfsSize = configured.rootfsSize;
-		const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
-		shellPath = bashProbe.stdout.trim() || "/bin/sh";
-		vm = created;
-		ctx?.ui.setStatus(
-			"gondolin",
-			ctx.ui.theme.fg("accent", `Gondolin: ${created.id.slice(0, 8)} (${GUEST_WORKSPACE})`),
-		);
-		ctx?.ui.notify(`Gondolin VM ready. ${localCwd} is mounted at ${GUEST_WORKSPACE}.`, "info");
-		return created;
+		try {
+			const configured = await loadGondolinMounts(localCwd, configPath);
+			const created = await VM.create({
+				sessionLabel: `pi ${path.basename(localCwd)}`,
+				rootfs: { mode: "cow", size: configured.rootfsSize },
+				// Build tools need scratch space beyond the default memory-backed /tmp capacity.
+				tmpfs: {},
+				env: { TMPDIR: "/tmp" },
+				vfs: { mounts: configured.mounts },
+			});
+			try {
+				// exec waits for the VFS bind mounts, so the internal lower layers exist before the overlays
+				// are assembled. A VM whose mounts differ from the configuration is never published.
+				await initializeOverlays(created, configured.overlays);
+				const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
+				shellPath = bashProbe.stdout.trim() || "/bin/sh";
+			} catch (error) {
+				await created.close().catch((closeError) => {
+					ctx?.ui.notify(`Gondolin: could not close the VM after a startup failure: ${String(closeError)}`, "error");
+				});
+				throw error;
+			}
+			readOnlyPaths = configured.readOnlyPaths;
+			overlays = configured.overlays;
+			rootfsSize = configured.rootfsSize;
+			vm = created;
+			ctx?.ui.setStatus(
+				"gondolin",
+				ctx.ui.theme.fg("accent", `Gondolin: ${created.id.slice(0, 8)} (${GUEST_WORKSPACE})`),
+			);
+			ctx?.ui.notify(`Gondolin VM ready. ${localCwd} is mounted at ${GUEST_WORKSPACE}.`, "info");
+			return created;
+		} catch (error) {
+			ctx?.ui.setStatus("gondolin", ctx.ui.theme.fg("error", "Gondolin: startup failed"));
+			throw error;
+		}
 	}
 
 	async function ensureVm(ctx?: ExtensionContext): Promise<VM> {
@@ -456,6 +485,10 @@ export default function (pi: ExtensionAPI) {
 					`Root disk: ${rootfsSize} (temporary copy-on-write)`,
 					`Temporary files: /tmp (disk-backed)`,
 					...readOnlyPaths.map((directory) => `Read-only mount: ${directory}`),
+					...overlays.map(describeOverlay),
+					...(overlays.length
+						? ["Overlay sources are readable by the agent; read-only prevents host changes, not disclosure"]
+						: []),
 					`Shell: ${shellPath}`,
 				].join("\n"),
 				"info",
@@ -556,6 +589,11 @@ export default function (pi: ExtensionAPI) {
 		const mountsPrompt = readOnlyPaths.length
 			? `\n\nAdditional host directories mounted read-only in the Gondolin VM (same absolute paths; use absolute paths in tools and shell commands). Paths on these mounts stay read-only even if they contain the project; use /workspace paths or relative paths to modify the project:\n${readOnlyPaths.map((directory) => `- ${directory}`).join("\n")}`
 			: "";
-		return { systemPrompt: systemPrompt + mountsPrompt };
+		const overlaysPrompt = overlays.length
+			? `\n\nOverlay mounts in the Gondolin VM expose read-only host directories as writable merged views (use absolute paths in tools and shell commands). New files, modifications, deletions, and renames there affect only the temporary guest layer and are discarded when the VM stops; host files are never changed:\n${overlays
+					.map((overlay) => `- ${overlay.guestPath} ← ${overlay.lowerLayers.map((layer) => layer.hostPath).join(", ")}`)
+					.join("\n")}`
+			: "";
+		return { systemPrompt: systemPrompt + mountsPrompt + overlaysPrompt };
 	});
 }

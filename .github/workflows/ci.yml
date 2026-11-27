@@ -22,3 +22,15 @@ jobs:
       - run: node node_modules/vitest/vitest.mjs run
       - run: node --test test/package.test.mjs
       - run: npm pack --dry-run --ignore-scripts
+  # The guest initialization commands against real OverlayFS mounts; needs permission to mount filesystems.
+  overlay-mount:
+    runs-on: ubuntu-latest
+    container:
+      image: node:24-bookworm
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci --ignore-scripts
+      - run: node node_modules/vitest/vitest.mjs run test/overlay-mount.test.ts
+        env:
+          PI_IRONBOX_MOUNT_TESTS: "1"

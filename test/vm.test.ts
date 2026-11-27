@@ -1,0 +1,153 @@
+// Boot real Gondolin VMs through the extension and verify the overlay behavior end to end. Opt in with
+// PI_IRONBOX_TEST_VM=1 on a host that can run the VM (QEMU/KVM or libkrun); the first run may need network
+// access to download the guest image. The VM-free suites cover everything that does not need a real guest.
+
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { VM } from "@earendil-works/gondolin";
+import type {
+	ExtensionAPI,
+	ExtensionContext,
+	ExtensionToolContext,
+	RegisteredCommand,
+	ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import gondolinExtension from "../src/index.ts";
+import { expectedOverlayScenario, overlayScenarioCommand, parseOverlayScenario } from "./overlay-scenario.ts";
+
+const TARGET = "/root/.m2/repository";
+const LOWER_MOUNT = "/run/pi-ironbox/lower/maven-cache/0";
+// The first boot may download the guest image; later boots take seconds.
+const BOOT_TIMEOUT = 10 * 60_000;
+
+describe.runIf(process.env.PI_IRONBOX_TEST_VM === "1")("overlays in a real Gondolin VM", () => {
+	let root: string;
+	let workspace: string;
+	let repository: string;
+	let tools: Map<string, ToolDefinition>;
+	let sessionShutdown: (event: unknown, ctx: ExtensionContext) => Promise<void>;
+	let created: VM[];
+
+	beforeEach(async () => {
+		root = await mkdtemp(path.join(tmpdir(), "pi-ironbox-vm-"));
+		workspace = path.join(root, "project");
+		repository = path.join(root, ".m2", "repository");
+		await mkdir(workspace);
+		await mkdir(path.join(repository, "org", "example"), { recursive: true });
+		await writeFile(path.join(repository, "org", "example", "lib.jar"), "artifact");
+		await writeFile(path.join(repository, "README.md"), "lower layer\n");
+		// A private sibling of the lower layer that must not become visible through the overlay.
+		await writeFile(path.join(root, ".m2", "settings.xml"), "<servers>credentials</servers>");
+		vi.stubEnv("PI_CODING_AGENT_DIR", root);
+		vi.spyOn(process, "cwd").mockReturnValue(workspace);
+		created = [];
+		const create = VM.create.bind(VM);
+		vi.spyOn(VM, "create").mockImplementation(async (options) => {
+			const vm = await create(options);
+			created.push(vm);
+			return vm;
+		});
+		tools = new Map();
+		gondolinExtension({
+			registerTool: (tool: ToolDefinition) => {
+				tools.set(tool.name, tool);
+			},
+			registerCommand: (_name: string, _options: Omit<RegisteredCommand, "name" | "sourceInfo">) => {},
+			on: (event: string, handler: unknown) => {
+				if (event === "session_shutdown") {
+					sessionShutdown = handler as (event: unknown, ctx: ExtensionContext) => Promise<void>;
+				}
+				return () => {};
+			},
+		} as unknown as ExtensionAPI);
+	});
+
+	afterEach(async () => {
+		await Promise.all(created.map((vm) => vm.close().catch(() => {})));
+		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
+		await rm(root, { recursive: true, force: true });
+	});
+
+	async function execute(name: string, params: Record<string, unknown>) {
+		const context = {
+			ui: { notify: vi.fn(), setStatus: vi.fn(), theme: { fg: (_color: string, text: string) => text } },
+		};
+		return tools
+			.get(name)!
+			.execute("test-call", params, undefined, undefined, context as unknown as ExtensionToolContext);
+	}
+
+	const text = (result: { content: Array<{ type: string; text?: string }> }) => {
+		const block = result.content[0];
+		if (block.type !== "text" || block.text === undefined) throw new Error("Expected text output");
+		return block.text;
+	};
+
+	async function configureOverlay(name: string, guestPath: string) {
+		await writeFile(
+			path.join(root, "gondolin.json"),
+			JSON.stringify({ overlays: [{ name, lowerPaths: [repository], guestPath }] }),
+		);
+	}
+
+	it(
+		"serves host files through the merged view, keeps every change guest-local, and discards them on shutdown",
+		async () => {
+			await configureOverlay("maven-cache", TARGET);
+			const library = `${TARGET}/org/example/lib.jar`;
+
+			// Host files are readable through the merged target.
+			expect(text(await execute("read", { path: library }))).toBe("artifact");
+			expect(text(await execute("ls", { path: TARGET }))).toBe("org/");
+
+			await execute("write", { path: `${TARGET}/NEW.txt`, content: "guest-only" });
+			// File tools and shell commands observe the same view: a copy-up, a deletion, and a rename through
+			// the shell are all visible to the tools afterwards, and the private sibling stays unreachable.
+			const scenario = parseOverlayScenario(text(await execute("bash", { command: overlayScenarioCommand(TARGET) })));
+			expect(scenario).toEqual(expectedOverlayScenario);
+			await expect(execute("read", { path: library })).rejects.toThrow();
+			expect(text(await execute("read", { path: `${TARGET}/README-moved.md` }))).toMatch(/^lower layer\nappended\n?$/);
+			expect(text(await execute("ls", { path: TARGET }))).toBe("NEW.txt\norg/\nREADME-moved.md");
+			expect(text(await execute("find", { pattern: "*.md", path: TARGET }))).toBe(`${TARGET}/README-moved.md`);
+			expect(text(await execute("grep", { pattern: "appended", path: TARGET }))).toBe("README-moved.md:2: appended");
+
+			// The host directory behind the lower layer is untouched.
+			expect((await readdir(repository)).sort()).toEqual(["README.md", "org"]);
+			expect(await readFile(path.join(repository, "README.md"), "utf8")).toBe("lower layer\n");
+			expect(await readFile(path.join(repository, "org", "example", "lib.jar"), "utf8")).toBe("artifact");
+
+			// Only the internal lower layer is a VFS mount; the target is a real OverlayFS mount in the guest.
+			const mounts = vi.mocked(VM.create).mock.calls[0][0]?.vfs?.mounts ?? {};
+			expect(Object.keys(mounts)).toEqual(["/workspace", LOWER_MOUNT]);
+			const procMounts = text(await execute("bash", { command: `grep -F ' ${TARGET} overlay ' /proc/mounts` }));
+			expect(procMounts).toContain(`lowerdir=${LOWER_MOUNT}`);
+			expect(procMounts).toContain("upperdir=/var/lib/pi-ironbox/overlays/maven-cache/upper");
+
+			// Shutdown discards the upper layer; the next session starts from the pristine host view.
+			await sessionShutdown(undefined, {
+				ui: { setStatus: vi.fn(), theme: { fg: (_color: string, value: string) => value } },
+			} as unknown as ExtensionContext);
+			await expect(execute("read", { path: `${TARGET}/NEW.txt` })).rejects.toThrow();
+			expect(text(await execute("read", { path: library }))).toBe("artifact");
+			expect(created).toHaveLength(2);
+		},
+		BOOT_TIMEOUT,
+	);
+
+	it(
+		"fails startup with a contextual error and closes the VM when the target cannot be prepared",
+		async () => {
+			// /etc/motd is a file in the guest image, so the overlay directories cannot be created there.
+			await configureOverlay("motd", "/etc/motd");
+			await expect(execute("read", { path: "/etc/motd" })).rejects.toThrow(
+				'Overlay "motd": could not create the overlay directories (exit 1)',
+			);
+			expect(created).toHaveLength(1);
+			await expect(created[0].exec(["/bin/true"])).rejects.toThrow("closed");
+		},
+		BOOT_TIMEOUT,
+	);
+});
