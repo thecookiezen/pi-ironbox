@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadGondolinMounts, OVERLAY_LOWER_ROOT, OVERLAY_STATE_ROOT, type OverlayPlan } from "../src/mounts.ts";
-import { initializeOverlays, type OverlayExecResult } from "../src/overlays.ts";
+import { initializeOverlays, type OverlayExecResult, type OverlayGuest } from "../src/overlays.ts";
 import { expectedOverlayScenario, overlayScenarioCommand, parseOverlayScenario } from "./overlay-scenario.ts";
 
 /** Whether this process may mount OverlayFS here; checked once so the suite can be skipped up front. */
@@ -39,13 +39,18 @@ const belongsHere = (mountPoint: string) =>
 	mountPoint.startsWith(`${OVERLAY_LOWER_ROOT}/`) ||
 	mountPoint.startsWith(`${OVERLAY_STATE_ROOT}/`);
 
-/** Runs the guest commands in the current namespace, the way `vm.exec` runs them in the guest. */
+/** Runs the guest surface in the current namespace, the way `vm.exec` and `vm.fs` run it in the guest. */
 const localGuest = {
 	exec(command: string[]): Promise<OverlayExecResult> {
 		const result = spawnSync(command[0], command.slice(1), { encoding: "utf8" });
 		return Promise.resolve({ exitCode: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" });
 	},
-};
+	fs: {
+		listDir: (dirPath: string) => readdir(dirPath),
+		mkdir: (dirPath: string, options?: { recursive?: boolean }) => mkdir(dirPath, options),
+		readFile: (filePath: string, options: { encoding: BufferEncoding }) => readFile(filePath, options),
+	},
+} as OverlayGuest;
 
 describe.runIf(canMountOverlays())("overlay mounts (real OverlayFS)", () => {
 	let root: string;
@@ -200,7 +205,7 @@ describe.runIf(canMountOverlays())("overlay mounts (real OverlayFS)", () => {
 		await writeFile(path.posix.join(guestPath, "existing.txt"), "guest file");
 
 		await expect(initializeOverlays(localGuest, [plan])).rejects.toThrow(
-			`Overlay "occupied": refusing to mount over a non-empty target (exit 1): target already exists and is not empty: ${guestPath}`,
+			`Overlay "occupied": refusing to mount over a non-empty target: ${guestPath}`,
 		);
 		expect(isMountPoint(guestPath)).toBe(false);
 		expect(await readFile(path.posix.join(guestPath, "existing.txt"), "utf8")).toBe("guest file");
@@ -218,7 +223,7 @@ describe.runIf(canMountOverlays())("overlay mounts (real OverlayFS)", () => {
 		await writeFile(file, "not a directory");
 		const filePlan = await planOverlay("file", file, [hostRepository]);
 		await expect(initializeOverlays(localGuest, [filePlan])).rejects.toThrow(
-			'Overlay "file": could not create the overlay directories (exit 1)',
+			'Overlay "file": could not create the overlay directories',
 		);
 		expect(isMountPoint(file)).toBe(false);
 	});

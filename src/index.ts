@@ -5,6 +5,7 @@
  * expose host directories through writable views whose changes stay in the VM.
  */
 
+import { constants } from "node:fs";
 import path from "node:path";
 import { VM } from "@earendil-works/gondolin";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -421,8 +422,13 @@ export default function (pi: ExtensionAPI) {
 				// exec waits for the VFS bind mounts, so the internal lower layers exist before the overlays
 				// are assembled. A VM whose mounts differ from the configuration is never published.
 				await initializeOverlays(created, configured.overlays);
-				const bashProbe = await created.exec(["/bin/sh", "-lc", "command -v bash || true"]);
-				shellPath = bashProbe.stdout.trim() || "/bin/sh";
+				// The Alpine image installs bash at /bin/bash (also Gondolin's default shell); BusyBox sh is the fallback.
+				try {
+					await created.fs.access("/bin/bash", { mode: constants.X_OK });
+					shellPath = "/bin/bash";
+				} catch {
+					shellPath = "/bin/sh";
+				}
 			} catch (error) {
 				await created.close().catch((closeError) => {
 					ctx?.ui.notify(`Gondolin: could not close the VM after a startup failure: ${String(closeError)}`, "error");

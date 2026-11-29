@@ -1,8 +1,8 @@
-// Verify the guest-side OverlayFS initialization commands without starting a VM.
+// Verify the guest-side OverlayFS initialization against a simulated guest surface, without starting a VM.
 
 import { describe, expect, it, vi } from "vitest";
 import type { OverlayPlan } from "../src/mounts.ts";
-import { initializeOverlays } from "../src/overlays.ts";
+import { initializeOverlays, type OverlayGuest } from "../src/overlays.ts";
 
 type ExecResult = { exitCode: number; stdout: string; stderr: string };
 
@@ -25,136 +25,143 @@ const gradleCache: OverlayPlan = {
 	workDir: "/var/lib/pi-ironbox/overlays/gradle-cache/work",
 };
 
-/** Records every guest command and lets a test fail selected ones. */
-function fakeGuest(fail?: (command: string[]) => ExecResult | undefined) {
-	const commands: string[][] = [];
+/** Records every guest interaction as `exec:<argv>` or `fs:<operation> <path>` and lets a test fail selected ones. */
+function fakeGuest(
+	options: {
+		exec?: (command: string[]) => ExecResult | undefined;
+		listDir?: (dirPath: string) => Promise<string[]> | string[];
+		readFile?: (filePath: string) => string;
+		mkdirError?: Error;
+	} = {},
+) {
+	const timeline: string[] = [];
 	const exec = vi.fn((command: string[]) => {
-		commands.push(command);
-		return Promise.resolve(fail?.(command) ?? { exitCode: 0, stdout: "", stderr: "" });
+		timeline.push(`exec:${command.join(" ")}`);
+		return Promise.resolve(options.exec?.(command) ?? { exitCode: 0, stdout: "", stderr: "" });
 	});
-	return { commands, exec, guest: { exec } };
+	const fs = {
+		listDir: vi.fn((dirPath: string) => {
+			timeline.push(`fs:listDir ${dirPath}`);
+			const entries = options.listDir?.(dirPath);
+			if (entries) return Promise.resolve(entries);
+			throw new Error(`failed to list guest directory '${dirPath}': No such file or directory`);
+		}),
+		mkdir: vi.fn((dirPath: string, mkdirOptions?: { recursive?: boolean }) => {
+			timeline.push(`fs:mkdir ${dirPath}`);
+			expect(mkdirOptions).toEqual({ recursive: true });
+			if (options.mkdirError) return Promise.reject(options.mkdirError);
+			return Promise.resolve();
+		}),
+		readFile: vi.fn((filePath: string) => {
+			timeline.push(`fs:readFile ${filePath}`);
+			if (filePath !== "/proc/filesystems") throw new Error(`unexpected read: ${filePath}`);
+			return Promise.resolve(options.readFile?.(filePath) ?? "nodev\toverlay\n");
+		}),
+	};
+	return { timeline, guest: { exec, fs } satisfies OverlayGuest };
 }
 
-const executables = (commands: string[][]) => commands.map((command) => command[0]);
-
 describe("overlay guest initialization", () => {
-	it("runs no guest command when no overlay is configured", async () => {
-		const { exec, guest } = fakeGuest();
+	it("touches no guest surface when no overlay is configured", async () => {
+		const { timeline, guest } = fakeGuest();
 		await initializeOverlays(guest, []);
-		expect(exec).not.toHaveBeenCalled();
+		expect(timeline).toEqual([]);
 	});
 
 	it("checks OverlayFS support, creates the directories, and mounts every overlay in order", async () => {
-		const { commands, guest } = fakeGuest();
+		const { timeline, guest } = fakeGuest();
 		await initializeOverlays(guest, [mavenCache, gradleCache]);
 
-		expect(executables(commands)).toEqual([
-			"/bin/sh",
-			"/bin/sh",
-			"/bin/mkdir",
-			"/bin/mount",
-			"/bin/sh",
-			"/bin/mkdir",
-			"/bin/mount",
-		]);
-		expect(commands[0].slice(0, 2)).toEqual(["/bin/sh", "-c"]);
-		expect(commands[0][2]).toContain("/sbin/modprobe overlay");
-		expect(commands[0][2]).toContain("grep -qw overlay /proc/filesystems");
-
-		expect(commands[1]).toEqual([
-			"/bin/sh",
-			"-c",
-			expect.stringContaining('/bin/ls -A -- "$target"'),
-			"sh",
-			"/root/.m2/repository",
-		]);
-		expect(commands[2]).toEqual(["/bin/mkdir", "-p", mavenCache.upperDir, mavenCache.workDir, "/root/.m2/repository"]);
-		expect(commands[3]).toEqual([
-			"/bin/mount",
-			"-t",
-			"overlay",
-			"overlay",
-			"-o",
-			"lowerdir=/run/pi-ironbox/lower/maven-cache/0:/run/pi-ironbox/lower/maven-cache/1,upperdir=/var/lib/pi-ironbox/overlays/maven-cache/upper,workdir=/var/lib/pi-ironbox/overlays/maven-cache/work",
-			"--",
-			"/root/.m2/repository",
-		]);
-
-		expect(commands[4].at(-1)).toBe("/root/.gradle/caches");
-		expect(commands[5]).toEqual([
-			"/bin/mkdir",
-			"-p",
-			gradleCache.upperDir,
-			gradleCache.workDir,
-			"/root/.gradle/caches",
-		]);
-		expect(commands[6]).toEqual([
-			"/bin/mount",
-			"-t",
-			"overlay",
-			"overlay",
-			"-o",
-			"lowerdir=/run/pi-ironbox/lower/gradle-cache/0,upperdir=/var/lib/pi-ironbox/overlays/gradle-cache/upper,workdir=/var/lib/pi-ironbox/overlays/gradle-cache/work",
-			"--",
-			"/root/.gradle/caches",
+		expect(timeline).toEqual([
+			"exec:/sbin/modprobe overlay",
+			"fs:readFile /proc/filesystems",
+			"fs:listDir /root/.m2/repository",
+			`fs:mkdir ${mavenCache.upperDir}`,
+			`fs:mkdir ${mavenCache.workDir}`,
+			"fs:mkdir /root/.m2/repository",
+			"exec:/bin/mount -t overlay overlay -o " +
+				"lowerdir=/run/pi-ironbox/lower/maven-cache/0:/run/pi-ironbox/lower/maven-cache/1," +
+				"upperdir=/var/lib/pi-ironbox/overlays/maven-cache/upper," +
+				"workdir=/var/lib/pi-ironbox/overlays/maven-cache/work -- /root/.m2/repository",
+			"fs:listDir /root/.gradle/caches",
+			`fs:mkdir ${gradleCache.upperDir}`,
+			`fs:mkdir ${gradleCache.workDir}`,
+			"fs:mkdir /root/.gradle/caches",
+			"exec:/bin/mount -t overlay overlay -o " +
+				"lowerdir=/run/pi-ironbox/lower/gradle-cache/0," +
+				"upperdir=/var/lib/pi-ironbox/overlays/gradle-cache/upper," +
+				"workdir=/var/lib/pi-ironbox/overlays/gradle-cache/work -- /root/.gradle/caches",
 		]);
 	});
 
-	it("passes the configured target as an argument instead of interpolating it", async () => {
+	it("passes every configured path as an argument, never inside a script or option string", async () => {
 		const target = "/root/cache; touch /tmp/pwned";
-		const { commands, guest } = fakeGuest();
+		const { timeline, guest } = fakeGuest();
 		await initializeOverlays(guest, [{ ...mavenCache, guestPath: target }]);
-		const mentions = commands.flatMap((command) =>
-			command.map((argument, index) => ({ argument, last: index === command.length - 1 })),
-		);
-		expect(mentions.length).toBeGreaterThan(0);
-		// Every occurrence is the final argument of a command: a positional parameter or the mount point.
-		expect(mentions.filter(({ argument }) => argument.includes("touch")).every(({ last }) => last)).toBe(true);
-		for (const script of commands.filter((command) => command[0] === "/bin/sh"))
-			expect(script[2]).not.toContain("/root/cache");
+		// No shell script is involved: exec calls are plain argv with the target only ever the final argument.
+		for (const entry of timeline.filter((line) => line.startsWith("exec:"))) {
+			expect(entry).not.toContain("-c ");
+		}
+		expect(timeline).toContain(`fs:listDir ${target}`);
+		expect(timeline).toContain(`fs:mkdir ${target}`);
+		const mount = timeline.find((line) => line.startsWith("exec:/bin/mount"));
+		expect(mount?.endsWith(`-- ${target}`)).toBe(true);
 	});
 
 	it("reports unsupported OverlayFS before touching the guest filesystem", async () => {
-		const { commands, guest } = fakeGuest(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+		const { timeline, guest } = fakeGuest({ readFile: () => "nodev\text4\n" });
 		await expect(initializeOverlays(guest, [mavenCache])).rejects.toThrow(
 			"OverlayFS is not available in the Gondolin guest: overlay is missing from /proc/filesystems after modprobe",
 		);
-		expect(executables(commands)).toEqual(["/bin/sh"]);
+		expect(timeline).toEqual(["exec:/sbin/modprobe overlay", "fs:readFile /proc/filesystems"]);
+	});
+
+	it("mounts anyway when the module loader is missing, as long as the kernel supports OverlayFS", async () => {
+		const { timeline, guest } = fakeGuest({
+			exec: (command) => {
+				if (command[0] === "/sbin/modprobe") throw new Error("modprobe: not found");
+				return undefined;
+			},
+		});
+		await initializeOverlays(guest, [mavenCache]);
+		expect(timeline).toContain(
+			"exec:/bin/mount -t overlay overlay -o " +
+				"lowerdir=/run/pi-ironbox/lower/maven-cache/0:/run/pi-ironbox/lower/maven-cache/1," +
+				"upperdir=/var/lib/pi-ironbox/overlays/maven-cache/upper," +
+				"workdir=/var/lib/pi-ironbox/overlays/maven-cache/work -- /root/.m2/repository",
+		);
 	});
 
 	it("refuses to mount over a non-empty target", async () => {
-		const { commands, guest } = fakeGuest((command) =>
-			command[0] === "/bin/sh" && command[2].includes("ls -A")
-				? { exitCode: 1, stdout: "", stderr: "target already exists and is not empty: /root/.m2/repository" }
-				: undefined,
-		);
+		const { timeline, guest } = fakeGuest({ listDir: () => ["org", "settings.xml"] });
 		await expect(initializeOverlays(guest, [mavenCache])).rejects.toThrow(
-			'Overlay "maven-cache": refusing to mount over a non-empty target (exit 1): target already exists and is not empty: /root/.m2/repository',
+			'Overlay "maven-cache": refusing to mount over a non-empty target: /root/.m2/repository',
 		);
-		expect(executables(commands)).toEqual(["/bin/sh", "/bin/sh"]);
+		expect(timeline.filter((line) => line.startsWith("exec:/bin/mount"))).toEqual([]);
 	});
 
 	it("reports directory creation failures with the overlay name", async () => {
-		const { commands, guest } = fakeGuest((command) =>
-			command[0] === "/bin/mkdir"
-				? { exitCode: 1, stdout: "", stderr: "mkdir: /root/.m2/repository: File exists" }
-				: undefined,
-		);
+		const { timeline, guest } = fakeGuest({
+			mkdirError: new Error("failed to create guest directory '/root/.m2/repository': File exists"),
+		});
 		await expect(initializeOverlays(guest, [mavenCache])).rejects.toThrow(
-			'Overlay "maven-cache": could not create the overlay directories (exit 1): mkdir: /root/.m2/repository: File exists',
+			'Overlay "maven-cache": could not create the overlay directories: ' +
+				"failed to create guest directory '/root/.m2/repository': File exists",
 		);
-		expect(executables(commands)).not.toContain("/bin/mount");
+		expect(timeline.filter((line) => line.startsWith("exec:/bin/mount"))).toEqual([]);
 	});
 
 	it("reports mount failures and stops before the next overlay", async () => {
-		const { commands, guest } = fakeGuest((command) =>
-			command[0] === "/bin/mount"
-				? { exitCode: 32, stdout: "mount: mounting /root/.m2/repository failed", stderr: "" }
-				: undefined,
-		);
+		const { timeline, guest } = fakeGuest({
+			exec: (command) =>
+				command[0] === "/bin/mount"
+					? { exitCode: 32, stdout: "mount: mounting /root/.m2/repository failed", stderr: "" }
+					: undefined,
+		});
 		await expect(initializeOverlays(guest, [mavenCache, gradleCache])).rejects.toThrow(
-			'Overlay "maven-cache": could not mount the overlay at /root/.m2/repository (exit 32): mount: mounting /root/.m2/repository failed',
+			'Overlay "maven-cache": could not mount the overlay at /root/.m2/repository (exit 32): ' +
+				"mount: mounting /root/.m2/repository failed",
 		);
-		expect(commands.filter((command) => command[0] === "/bin/mount")).toHaveLength(1);
+		expect(timeline.filter((line) => line.startsWith("exec:/bin/mount"))).toHaveLength(1);
 	});
 });

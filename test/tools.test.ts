@@ -21,10 +21,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import gondolinExtension from "../src/index.ts";
 
 const OVERLAY_TARGET = "/root/.m2/repository";
+const OVERLAY_UPPER = "/var/lib/pi-ironbox/overlays/maven-cache/upper";
+const OVERLAY_WORK = "/var/lib/pi-ironbox/overlays/maven-cache/work";
 const LOWER_MOUNT = "/run/pi-ironbox/lower/maven-cache/0";
-const MOUNT_COMMAND = `exec:/bin/mount -t overlay overlay -o lowerdir=${LOWER_MOUNT},upperdir=/var/lib/pi-ironbox/overlays/maven-cache/upper,workdir=/var/lib/pi-ironbox/overlays/maven-cache/work -- ${OVERLAY_TARGET}`;
-const OVERLAYFS_PROBE =
-	"exec:/bin/sh -c set -eu\n/sbin/modprobe overlay > /dev/null 2>&1 || true\ngrep -qw overlay /proc/filesystems";
+const MOUNT_COMMAND = `exec:/bin/mount -t overlay overlay -o lowerdir=${LOWER_MOUNT},upperdir=${OVERLAY_UPPER},workdir=${OVERLAY_WORK} -- ${OVERLAY_TARGET}`;
+const OVERLAYFS_PROBE = "exec:/sbin/modprobe overlay";
+const PROC_FILESYSTEMS_READ = "fs:readFile /proc/filesystems";
 
 describe("Gondolin tool routing and lifecycle", () => {
 	let root: string;
@@ -46,6 +48,8 @@ describe("Gondolin tool routing and lifecycle", () => {
 	/** Paths below these roots behave like the guest's own disk, exactly as overlay targets do. */
 	let guestRoots: string[];
 	let guestFiles: Map<string, string>;
+	/** What the guest reports from /proc/filesystems until a test says otherwise. */
+	let procFilesystems: string;
 
 	beforeEach(async () => {
 		root = await mkdtemp(path.join(tmpdir(), "pi-ironbox-tools-"));
@@ -64,8 +68,10 @@ describe("Gondolin tool routing and lifecycle", () => {
 		execResults = undefined;
 		guestRoots = [];
 		guestFiles = new Map();
+		procFilesystems = "nodev\toverlay\n";
 		vi.spyOn(VM, "create").mockImplementation(async (options) => {
 			const mounts = options?.vfs?.mounts ?? {};
+			let mounted = false;
 			const isGuestPath = (filePath: string) =>
 				guestRoots.some((guestRoot) => filePath === guestRoot || filePath.startsWith(`${guestRoot}/`));
 			const isGuestDirectory = (filePath: string) =>
@@ -101,11 +107,11 @@ describe("Gondolin tool routing and lifecycle", () => {
 					shellCwds.push(options?.cwd);
 					shellEnvs.push(options?.env);
 					const failure = execResults?.(command);
-					const shellProbe = command.at(-1) === "command -v bash || true";
+					if (command[0] === "/bin/mount") mounted = true;
 					return Object.assign(
 						Promise.resolve({
 							exitCode: failure?.exitCode ?? 0,
-							stdout: failure?.stdout ?? (shellProbe ? "/bin/sh" : ""),
+							stdout: failure?.stdout ?? "",
 							stderr: failure?.stderr ?? "",
 						}),
 						{ output: async function* () {} },
@@ -121,6 +127,8 @@ describe("Gondolin tool routing and lifecycle", () => {
 							await target.provider.stat(target.relative);
 							return;
 						}
+						// The guest's own shell lives outside the simulated roots; only the startup probe depends on it.
+						if (filePath === "/bin/bash") return;
 						guestStat(filePath);
 					},
 					async stat(filePath: string) {
@@ -131,6 +139,8 @@ describe("Gondolin tool routing and lifecycle", () => {
 						const target = await resolve(filePath, "listDir");
 						if (target) return target.provider.readdir(target.relative);
 						if (!isGuestDirectory(filePath)) throw new Error(`Not a directory: ${filePath}`);
+						// Until the mount runs, an overlay target is an empty guest directory; the merged view follows.
+						if (!mounted) return [];
 						const prefix = `${filePath}/`;
 						return [
 							...new Set(
@@ -141,6 +151,10 @@ describe("Gondolin tool routing and lifecycle", () => {
 						].sort();
 					},
 					async readFile(filePath: string, options?: { encoding?: BufferEncoding }) {
+						if (filePath === "/proc/filesystems") {
+							timeline.push(`fs:readFile ${filePath}`);
+							return procFilesystems;
+						}
 						const target = await resolve(filePath, "readFile");
 						if (target) {
 							const handle = await target.provider.open(target.relative, "r");
@@ -223,7 +237,8 @@ describe("Gondolin tool routing and lifecycle", () => {
 			path.join(root, "gondolin.json"),
 			JSON.stringify({ overlays: [{ name: "maven-cache", lowerPaths: [repository], guestPath }] }),
 		);
-		guestRoots = [guestPath];
+		// The ephemeral upper layer lives on the guest disk as well, below Ironbox's internal state root.
+		guestRoots = ["/var/lib/pi-ironbox/overlays", guestPath];
 		guestFiles.set(path.posix.join(guestPath, "org", "example", "lib.jar"), "artifact");
 	}
 
@@ -392,8 +407,9 @@ describe("Gondolin tool routing and lifecycle", () => {
 		// OverlayFS is checked first, the overlay is mounted, and only then do tools touch the target.
 		const mounted = timeline.indexOf(MOUNT_COMMAND);
 		expect(mounted).toBeGreaterThan(timeline.indexOf(OVERLAYFS_PROBE));
+		expect(mounted).toBeGreaterThan(timeline.indexOf(PROC_FILESYSTEMS_READ));
 		expect(mounted).toBeLessThan(timeline.indexOf(`fs:readFile ${OVERLAY_TARGET}/org/example/lib.jar`));
-		expect(timeline.indexOf("exec:/bin/sh -lc command -v bash || true")).toBeGreaterThan(mounted);
+		expect(timeline.indexOf("fs:access /bin/bash")).toBeGreaterThan(mounted);
 	});
 
 	it("serves read, write, edit, ls, find, grep, and bash from one guest view of the overlay", async () => {
@@ -431,7 +447,10 @@ describe("Gondolin tool routing and lifecycle", () => {
 			`Overlay "maven-cache": could not mount the overlay at ${OVERLAY_TARGET} (exit 32): mount: ${OVERLAY_TARGET}: wrong fs type, bad option`,
 		);
 		expect(timeline.filter((entry) => entry === "close")).toHaveLength(1);
-		expect(timeline.filter((entry) => entry.startsWith("fs:"))).toEqual([]);
+		// Every filesystem interaction belongs to the failed startup; the failed VM touches nothing afterwards.
+		const failedMount = timeline.indexOf(MOUNT_COMMAND);
+		expect(failedMount).toBeGreaterThan(-1);
+		expect(timeline.slice(failedMount + 1).filter((entry) => entry.startsWith("fs:"))).toEqual([]);
 
 		// The failed VM is not reused: the next call starts a fresh one, which succeeds once the fault is gone.
 		execResults = undefined;
@@ -443,14 +462,13 @@ describe("Gondolin tool routing and lifecycle", () => {
 
 	it("reports unsupported OverlayFS, closes the VM, and changes nothing else", async () => {
 		await configureOverlay();
-		execResults = (command) => (command[0] === "/bin/sh" ? { exitCode: 1, stdout: "", stderr: "" } : undefined);
+		procFilesystems = "nodev\text4\n";
 		await expect(execute("read", { path: OVERLAY_TARGET })).rejects.toThrow(
 			"OverlayFS is not available in the Gondolin guest: overlay is missing from /proc/filesystems after modprobe",
 		);
-		expect(timeline.filter((entry) => entry.startsWith("exec:") || entry === "close")).toEqual([
-			OVERLAYFS_PROBE,
-			"close",
-		]);
+		expect(
+			timeline.filter((entry) => entry.startsWith("exec:") || entry.startsWith("fs:") || entry === "close"),
+		).toEqual([OVERLAYFS_PROBE, PROC_FILESYSTEMS_READ, "close"]);
 	});
 
 	it("closes the VM on shutdown and prepares the overlays again for the next session", async () => {
