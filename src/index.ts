@@ -205,8 +205,8 @@ export default function (pi: ExtensionAPI) {
 		...localBash,
 		async execute(id, params, signal, onUpdate, ctx) {
 			bindUi(ctx?.ui);
-			const { files } = await session.guest();
-			return createBashTool(GUEST_WORKSPACE, { operations: files.bash }).execute(id, params, signal, onUpdate);
+			const { bash } = await session.guest();
+			return createBashTool(GUEST_WORKSPACE, { operations: bash }).execute(id, params, signal, onUpdate);
 		},
 	});
 
@@ -240,7 +240,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("user_bash", async (_event, ctx) => {
 		bindUi(ctx?.ui);
-		return { operations: (await session.guest()).files.bash };
+		return { operations: (await session.guest()).bash };
 	});
 
 	pi.on("before_agent_start", async (event, ctx) => {

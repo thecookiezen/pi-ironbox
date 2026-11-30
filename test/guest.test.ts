@@ -34,7 +34,7 @@ async function guest(options: RecordingGuestOptions = {}, overrides: Partial<Gon
 	const opened = await openGuest(recorded.io, plan(overrides), WORKSPACE);
 	// The shell probe belongs to opening the Guest; the timeline is what its files did afterwards.
 	recorded.timeline.length = 0;
-	return { ...recorded, guest: opened, files: opened.files };
+	return { ...recorded, guest: opened, files: opened.files, bash: opened.bash };
 }
 
 const text = (result: { content: Array<{ type: string; text?: string }> }) => {
@@ -113,10 +113,10 @@ describe("guest shell", () => {
 	});
 
 	it("starts in writable /workspace for the host workspace as working directory, even under a parent mount", async () => {
-		const { files, execs } = await guest({}, { readOnlyPaths: [PARENT, REFERENCE] });
-		await files.bash.exec("pwd", WORKSPACE, { onData: () => {} });
-		await files.bash.exec("ls", "/workspace", { onData: () => {} });
-		await files.bash.exec("cat notes.txt", REFERENCE, { onData: () => {} });
+		const { bash, execs } = await guest({}, { readOnlyPaths: [PARENT, REFERENCE] });
+		await bash.exec("pwd", WORKSPACE, { onData: () => {} });
+		await bash.exec("ls", "/workspace", { onData: () => {} });
+		await bash.exec("cat notes.txt", REFERENCE, { onData: () => {} });
 		expect(execs.map((call) => call.cwd)).toEqual(["/workspace", "/workspace", REFERENCE]);
 		expect(execs[0]).toEqual({
 			command: ["/bin/bash", "-lc", "pwd"],
@@ -126,12 +126,12 @@ describe("guest shell", () => {
 	});
 
 	it("replaces the host TMPDIR, keeps every other variable, and drops undefined ones", async () => {
-		const { files, execs } = await guest();
-		await files.bash.exec("true", "/workspace", {
+		const { bash, execs } = await guest();
+		await bash.exec("true", "/workspace", {
 			onData: () => {},
 			env: { TMPDIR: "/host-only/temporary", GONDOLIN_TEST_ENV: "preserved", UNSET: undefined },
 		});
-		await files.bash.exec("true", "/workspace", { onData: () => {} });
+		await bash.exec("true", "/workspace", { onData: () => {} });
 		expect(execs.map((call) => call.env)).toEqual([
 			{ TMPDIR: "/tmp", GONDOLIN_TEST_ENV: "preserved" },
 			{ TMPDIR: "/tmp" },
@@ -139,39 +139,37 @@ describe("guest shell", () => {
 	});
 
 	it("streams output as it arrives and reports the exit code", async () => {
-		const { files } = await guest({
+		const { bash } = await guest({
 			exec: (command) =>
 				command[2] === "make" ? { exitCode: 2, stdout: "compiling\n", stderr: "warning: x\n" } : undefined,
 		});
 		const output: Buffer[] = [];
-		const { exitCode } = await files.bash.exec("make", "/workspace", { onData: (data) => output.push(data) });
+		const { exitCode } = await bash.exec("make", "/workspace", { onData: (data) => output.push(data) });
 		expect(exitCode).toBe(2);
 		expect(Buffer.concat(output).toString()).toBe("compiling\nwarning: x\n");
 	});
 
 	it("maps cancellation, before the command and during it, to aborted", async () => {
-		const { files } = await guest({ exec: () => ({ hang: true }) });
-		await expect(
-			files.bash.exec("sleep 1", "/workspace", { onData: () => {}, signal: AbortSignal.abort() }),
-		).rejects.toThrow("aborted");
+		const { bash } = await guest({ exec: () => ({ hang: true }) });
+		await expect(bash.exec("sleep 1", "/workspace", { onData: () => {}, signal: AbortSignal.abort() })).rejects.toThrow(
+			"aborted",
+		);
 		const controller = new AbortController();
-		const running = files.bash.exec("sleep 1", "/workspace", { onData: () => {}, signal: controller.signal });
+		const running = bash.exec("sleep 1", "/workspace", { onData: () => {}, signal: controller.signal });
 		setTimeout(() => controller.abort(), 10);
 		await expect(running).rejects.toThrow("aborted");
 	});
 
 	it("reports a timeout with its seconds", async () => {
-		const { files } = await guest({ exec: () => ({ hang: true }) });
-		await expect(files.bash.exec("sleep 10", "/workspace", { onData: () => {}, timeout: 0.02 })).rejects.toThrow(
+		const { bash } = await guest({ exec: () => ({ hang: true }) });
+		await expect(bash.exec("sleep 10", "/workspace", { onData: () => {}, timeout: 0.02 })).rejects.toThrow(
 			"timeout:0.02",
 		);
 	});
 
 	it("passes a command that cannot start on to Pi", async () => {
-		const { files } = await guest({ exec: () => new Error("guest daemon unreachable") });
-		await expect(files.bash.exec("true", "/workspace", { onData: () => {} })).rejects.toThrow(
-			"guest daemon unreachable",
-		);
+		const { bash } = await guest({ exec: () => new Error("guest daemon unreachable") });
+		await expect(bash.exec("true", "/workspace", { onData: () => {} })).rejects.toThrow("guest daemon unreachable");
 	});
 });
 
@@ -348,6 +346,8 @@ describe("guest", () => {
 		const withPlan = plan({ readOnlyPaths: [REFERENCE], rootfsSize: "16G" });
 		const opened = await openGuest(recordingGuest().io, withPlan, WORKSPACE);
 		expect(opened).toMatchObject({ id: "test-vm", shell: "/bin/bash", plan: withPlan });
-		expect(Object.keys(opened.files).sort()).toEqual(["bash", "edit", "find", "grep", "ls", "read", "write"]);
+		// The shell is the Guest's, beside its executable, not one of its file operations.
+		expect(Object.keys(opened).sort()).toEqual(["bash", "files", "id", "plan", "shell"]);
+		expect(Object.keys(opened.files).sort()).toEqual(["edit", "find", "grep", "ls", "read", "write"]);
 	});
 });
