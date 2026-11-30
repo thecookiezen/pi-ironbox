@@ -2,12 +2,14 @@
 // PI_IRONBOX_TEST_VM=1 on a host that can run the VM (QEMU/KVM or libkrun); the first run may need network
 // access to download the guest image. The VM-free suites cover everything that does not need a real guest.
 
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { VM } from "@earendil-works/gondolin";
 import type {
 	ExtensionAPI,
+	ExtensionCommandContext,
 	ExtensionContext,
 	ExtensionToolContext,
 	RegisteredCommand,
@@ -28,6 +30,7 @@ describe.runIf(process.env.PI_IRONBOX_TEST_VM === "1")("overlays in a real Gondo
 	let repository: string;
 	let tools: Map<string, ToolDefinition>;
 	let sessionShutdown: (event: unknown, ctx: ExtensionContext) => Promise<void>;
+	let command: Omit<RegisteredCommand, "name" | "sourceInfo"> | undefined;
 	let created: VM[];
 
 	beforeEach(async () => {
@@ -54,7 +57,9 @@ describe.runIf(process.env.PI_IRONBOX_TEST_VM === "1")("overlays in a real Gondo
 			registerTool: (tool: ToolDefinition) => {
 				tools.set(tool.name, tool);
 			},
-			registerCommand: (_name: string, _options: Omit<RegisteredCommand, "name" | "sourceInfo">) => {},
+			registerCommand: (_name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
+				command = options;
+			},
 			on: (event: string, handler: unknown) => {
 				if (event === "session_shutdown") {
 					sessionShutdown = handler as (event: unknown, ctx: ExtensionContext) => Promise<void>;
@@ -149,5 +154,48 @@ describe.runIf(process.env.PI_IRONBOX_TEST_VM === "1")("overlays in a real Gondo
 			await expect(created[0].exec(["/bin/true"])).rejects.toThrow("closed");
 		},
 		BOOT_TIMEOUT,
+	);
+
+	// Beyond what this suite needs, building requires Gondolin's host prerequisites (mke2fs, lz4, cpio) and
+	// network access to Alpine's mirrors, so this test is opted into separately.
+	it.runIf(process.env.PI_IRONBOX_TEST_IMAGE_BUILD === "1")(
+		"builds an image with the declared packages, reuses it after a shutdown, and keeps session writes out of it",
+		async () => {
+			vi.stubEnv("XDG_CACHE_HOME", path.join(root, "cache"));
+			await writeFile(path.join(root, "gondolin.json"), JSON.stringify({ provision: { packages: ["jq"] } }));
+			const ui = () =>
+				({
+					waitForIdle: async () => {},
+					ui: { notify: vi.fn(), setStatus: vi.fn(), theme: { fg: (_color: string, value: string) => value } },
+				}) as unknown as ExtensionCommandContext;
+			const lastNotice = (ctx: ExtensionCommandContext) => vi.mocked(ctx.ui.notify).mock.calls.at(-1)?.[0] ?? "";
+
+			// The first session builds the image, and only then boots it.
+			expect(text(await execute("bash", { command: "jq --version" }))).toMatch(/^jq-\d/);
+			const imagePath = vi.mocked(VM.create).mock.calls[0][0]?.sandbox?.imagePath as string;
+			expect(imagePath).toMatch(/pi-ironbox[/\\]images[/\\][0-9a-f]{64}$/);
+			const checksum = async () =>
+				createHash("sha256")
+					.update(await readFile(path.join(imagePath, "rootfs.ext4")))
+					.digest("hex");
+			const pristine = await checksum();
+
+			// A session write lands on the temporary root disk and disappears with it; the image stays as built.
+			await execute("bash", { command: "echo guest-only > /root/guest-only.txt" });
+			await sessionShutdown(undefined, ui());
+			await expect(execute("read", { path: "/root/guest-only.txt" })).rejects.toThrow();
+			expect(text(await execute("bash", { command: "jq --version" }))).toMatch(/^jq-\d/);
+			expect(created).toHaveLength(2);
+			expect(await checksum()).toBe(pristine);
+
+			// /gondolin reports the reuse, and a rebuild boots a new VM from the rebuilt image.
+			const status = ui();
+			await command!.handler("", status);
+			expect(lastNotice(status)).toContain(`Image: ${imagePath} (reused from cache, built `);
+			await command!.handler("image rebuild", ui());
+			expect(created).toHaveLength(3);
+			expect(text(await execute("bash", { command: "jq --version" }))).toMatch(/^jq-\d/);
+		},
+		30 * 60_000,
 	);
 });
