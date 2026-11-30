@@ -12,6 +12,20 @@ import {
 	type OverlayPlan,
 } from "../src/mounts.ts";
 
+/** A minimal guest image directory: a manifest naming the three asset files Gondolin requires. */
+async function writeImage(directory: string): Promise<string> {
+	await mkdir(directory, { recursive: true });
+	for (const asset of ["vmlinuz-virt", "initramfs.cpio.lz4", "rootfs.ext4"])
+		await writeFile(path.join(directory, asset), asset);
+	await writeFile(
+		path.join(directory, "manifest.json"),
+		JSON.stringify({
+			assets: { kernel: "vmlinuz-virt", initramfs: "initramfs.cpio.lz4", rootfs: "rootfs.ext4" },
+		}),
+	);
+	return directory;
+}
+
 describe("Gondolin mount configuration", () => {
 	let root: string;
 	let workspace: string;
@@ -188,6 +202,108 @@ describe("Gondolin mount configuration", () => {
 				"conflicts with Ironbox's internal overlay storage",
 			);
 		}
+	});
+
+	describe("image selection", () => {
+		it("keeps Gondolin's default image when neither image nor provision is configured", async () => {
+			for (const config of [undefined, {}, { readOnlyPaths: [reference] }]) {
+				if (config) await writeFile(configPath, JSON.stringify(config));
+				const result = await loadGondolinMounts(workspace, configPath);
+				expect(result.image).toEqual({ source: "default" });
+			}
+		});
+
+		it("declares Alpine packages to install, independent of the configured order and duplicates", async () => {
+			await writeFile(
+				configPath,
+				JSON.stringify({ provision: { packages: ["maven", "git", "build-base", "openjdk21", "git"] } }),
+			);
+			const result = await loadGondolinMounts(workspace, configPath);
+			expect(result.image).toEqual({
+				source: "provision",
+				packages: ["build-base", "git", "maven", "openjdk21"],
+			});
+		});
+
+		it("selects an existing image directory by absolute path or ~/", async () => {
+			const imageDir = await writeImage(path.join(root, "java-dev-image"));
+			await writeFile(configPath, JSON.stringify({ image: imageDir }));
+			expect((await loadGondolinMounts(workspace, configPath)).image).toEqual({ source: "image", image: imageDir });
+
+			const homeRoot = await mkdtemp(path.join(homedir(), ".pi-ironbox-test-"));
+			try {
+				const homeImage = await writeImage(path.join(homeRoot, "java-dev-image"));
+				await writeFile(configPath, JSON.stringify({ image: `~/${path.basename(homeRoot)}/java-dev-image` }));
+				expect((await loadGondolinMounts(workspace, configPath)).image).toEqual({ source: "image", image: homeImage });
+			} finally {
+				await rm(homeRoot, { recursive: true, force: true });
+			}
+		});
+
+		it.each(["java-dev:latest", "alpine-base", "9ec8f6c5-bd1f-5ac8-9bc2-2efd531c2359"])(
+			"passes a Gondolin image selector through as written: %s",
+			async (image) => {
+				await writeFile(configPath, JSON.stringify({ image }));
+				expect((await loadGondolinMounts(workspace, configPath)).image).toEqual({ source: "image", image });
+			},
+		);
+
+		it.each([
+			['{"image":42}', "image must be an absolute directory path"],
+			['{"image":""}', "image must be an absolute directory path"],
+			[
+				'{"image":"images/java-dev"}',
+				"image must be an absolute directory path, start with ~/, or be a Gondolin image selector",
+			],
+			['{"image":"team/java-dev:latest"}', "image must be an absolute directory path"],
+			['{"image":"/missing/image"}', "image directory does not exist: /missing/image"],
+			['{"provision":42}', "provision must be an object with a packages array"],
+			['{"provision":{}}', "provision.packages must be a non-empty array of Alpine package names"],
+			['{"provision":{"packages":"git"}}', "provision.packages must be a non-empty array of Alpine package names"],
+			['{"provision":{"packages":[]}}', "provision.packages must be a non-empty array of Alpine package names"],
+			[
+				'{"provision":{"packages":[42]}}',
+				'provision.packages[0] must be an Alpine package name such as "build-base" or "python3-dev"',
+			],
+			[
+				'{"provision":{"packages":["git","--allow-untrusted"]}}',
+				'provision.packages[1] must be an Alpine package name such as "build-base" or "python3-dev"',
+			],
+			[
+				'{"provision":{"packages":["git=2.47.0"]}}',
+				'provision.packages[0] must be an Alpine package name such as "build-base" or "python3-dev"',
+			],
+			[
+				'{"provision":{"packages":["git@community"]}}',
+				'provision.packages[0] must be an Alpine package name such as "build-base" or "python3-dev"',
+			],
+			['{"provision":{"packages":["git"],"imagePolicy":"always"}}', 'provision.imagePolicy must be "build-if-missing"'],
+			[
+				'{"provision":{"packages":["git"],"commands":["npm i -g typescript"]}}',
+				"provision has an unsupported key: commands",
+			],
+			[
+				'{"image":"java-dev:latest","provision":{"packages":["git"]}}',
+				"image and provision cannot be combined: image selects an existing image, provision builds one from packages",
+			],
+		])("rejects invalid image configuration: %s", async (content, message) => {
+			await writeFile(configPath, content);
+			await expect(loadGondolinMounts(workspace, configPath)).rejects.toThrow(
+				`Invalid Gondolin configuration ${configPath}`,
+			);
+			await expect(loadGondolinMounts(workspace, configPath)).rejects.toThrow(message);
+		});
+
+		it("rejects an image path that is a file or an incomplete image directory", async () => {
+			const notes = path.join(reference, "notes.txt");
+			await writeFile(configPath, JSON.stringify({ image: notes }));
+			await expect(loadGondolinMounts(workspace, configPath)).rejects.toThrow(`image is not a directory: ${notes}`);
+
+			const incomplete = path.join(root, "incomplete");
+			await mkdir(incomplete);
+			await writeFile(configPath, JSON.stringify({ image: incomplete }));
+			await expect(loadGondolinMounts(workspace, configPath)).rejects.toThrow(`Missing guest assets in ${incomplete}`);
+		});
 	});
 
 	describe("overlays", () => {

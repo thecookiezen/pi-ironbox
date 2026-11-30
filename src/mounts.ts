@@ -4,6 +4,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { ReadonlyProvider, RealFSProvider, type VirtualProvider } from "@earendil-works/gondolin";
+import { type ImageSelection, loadImageSelection } from "./provisioning.ts";
 
 export const GUEST_WORKSPACE = "/workspace";
 
@@ -30,6 +31,8 @@ const CRITICAL_GUEST_PATHS = [
 	"/usr",
 	"/var",
 ];
+// Configuration keys below `gondolin.json`; anything else is refused rather than ignored.
+const CONFIG_KEYS = ["readOnlyPaths", "rootfsSize", "overlays", "image", "provision"];
 const OVERLAY_KEYS = ["name", "lowerPaths", "guestPath"];
 // The name becomes a guest path segment and part of a comma-separated mount option.
 const OVERLAY_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -60,6 +63,7 @@ export type GondolinMounts = {
 	readOnlyPaths: string[];
 	rootfsSize: string;
 	overlays: OverlayPlan[];
+	image: ImageSelection;
 };
 
 /** Load extra read-only directories and overlays; a missing configuration keeps the workspace-only default. */
@@ -72,7 +76,7 @@ export async function loadGondolinMounts(localCwd: string, configPath: string): 
 		content = await readFile(configPath, "utf8");
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-			return { mounts, readOnlyPaths: [], rootfsSize: "8G", overlays: [] };
+			return { mounts, readOnlyPaths: [], rootfsSize: "8G", overlays: [], image: { source: "default" } };
 		}
 		throw new Error(`Could not read Gondolin configuration ${configPath}`, { cause: error });
 	}
@@ -83,13 +87,14 @@ export async function loadGondolinMounts(localCwd: string, configPath: string): 
 		if (typeof config !== "object" || config === null || Array.isArray(config)) {
 			throw new Error("Expected an object with a readOnlyPaths array");
 		}
-		if (Object.keys(config).some((key) => key !== "readOnlyPaths" && key !== "rootfsSize" && key !== "overlays")) {
-			throw new Error("Only readOnlyPaths, rootfsSize, and overlays are supported");
+		if (Object.keys(config).some((key) => !CONFIG_KEYS.includes(key))) {
+			throw new Error(`Only ${CONFIG_KEYS.slice(0, -1).join(", ")} and ${CONFIG_KEYS.at(-1)} are supported`);
 		}
 		const rootfsSize: unknown = "rootfsSize" in config ? config.rootfsSize : "8G";
 		if (typeof rootfsSize !== "string" || !/^[1-9]\d*[KMGT]?$/i.test(rootfsSize)) {
 			throw new Error('rootfsSize must be a positive integer byte count or a size with K/M/G/T suffix, such as "8G"');
 		}
+		const image = await loadImageSelection(config);
 		const paths: unknown = "readOnlyPaths" in config ? config.readOnlyPaths : [];
 		if (!Array.isArray(paths)) throw new Error("readOnlyPaths must be an array of directory paths");
 
@@ -128,7 +133,7 @@ export async function loadGondolinMounts(localCwd: string, configPath: string): 
 				mounts[layer.mountPath] = new ReadonlyProvider(new RealFSProvider(layer.hostPath));
 			}
 		}
-		return { mounts, readOnlyPaths, rootfsSize, overlays };
+		return { mounts, readOnlyPaths, rootfsSize, overlays, image };
 	} catch (error) {
 		throw new Error(`Invalid Gondolin configuration ${configPath}: ${String(error)}`, { cause: error });
 	}
