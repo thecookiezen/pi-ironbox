@@ -8,9 +8,8 @@ import {
 	type ImageOutcome,
 	type ImageSelection,
 	type ImageToBoot,
-	imageCacheDirectory,
-	type PrepareImageOptions,
-	selectImage,
+	type SelectImage,
+	type SelectImageOptions,
 } from "./provisioning.ts";
 
 export type SessionSnapshot = {
@@ -30,6 +29,7 @@ export type SessionReport = {
 export type SessionOptions = {
 	createVm: (options: VMOptions) => Promise<VM>;
 	loadPlan: () => Promise<GondolinMounts>;
+	selectImage: SelectImage;
 	report?: SessionReport;
 	workspacePath: string;
 };
@@ -80,10 +80,9 @@ export function createSession(options: SessionOptions): Session {
 		return promise;
 	}
 
-	function imageOptions(selection: ImageSelection, force: boolean): PrepareImageOptions {
+	function imageOptions(selection: ImageSelection, force: boolean): SelectImageOptions {
 		const packages = selection.source === "provision" ? selection.packages : [];
 		return {
-			cacheDir: imageCacheDirectory(),
 			force,
 			onProgress: (line) =>
 				report.status(`Gondolin: building image for [${packages.join(", ")}]: ${forStatusLine(line)}`, "accent"),
@@ -112,7 +111,7 @@ export function createSession(options: SessionOptions): Session {
 			// written, a prepared one from the cache or built now, built again when `force`.
 			let toBoot: ImageToBoot;
 			try {
-				toBoot = await selectImage(loaded.image, imageOptions(loaded.image, force));
+				toBoot = await options.selectImage(loaded.image, imageOptions(loaded.image, force));
 			} catch (error) {
 				// The log of a failed build is what /gondolin image logs shows afterwards.
 				if (error instanceof ImageBuildError) imageOutcome = { status: "failed", logPath: error.logPath, error };

@@ -1,21 +1,13 @@
-// Drive the Session through its interface with fakes for its three dependencies: no Pi, no VM, no gondolin.json.
+// Drive the Session through its interface with fakes for its four dependencies: no Pi, no VM, no gondolin.json,
+// and no image cache.
 
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { buildAssets, type VirtualProvider, type VM, type VMOptions } from "@earendil-works/gondolin";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { VirtualProvider, VM, VMOptions } from "@earendil-works/gondolin";
+import { describe, expect, it, vi } from "vitest";
 import { type GondolinMounts, OVERLAY_LOWER_ROOT, OVERLAY_STATE_ROOT, type OverlayPlan } from "../src/mounts.ts";
 import type { PreparedImage } from "../src/provisioning.ts";
 import { createSession, NothingToRebuildError, type Session, type SessionReport } from "../src/session.ts";
 import { type RecordingGuestOptions, recordingGuest } from "./guest-fixture.ts";
-import { apkInstalledDb, buildOutput, writeImageAssets } from "./image-fixture.ts";
-
-// Gondolin's real builder needs host tooling and network access; a fake stands in for it.
-vi.mock("@earendil-works/gondolin", async (importOriginal) => ({
-	...(await importOriginal<typeof import("@earendil-works/gondolin")>()),
-	buildAssets: vi.fn(),
-}));
+import { apkInstalledDb, fakeSelectImage } from "./image-fixture.ts";
 
 const OVERLAY_TARGET = "/root/.m2/repository";
 const OVERLAY_UPPER = `${OVERLAY_STATE_ROOT}/maven-cache/upper`;
@@ -26,7 +18,8 @@ const OVERLAY_PROBE = "exec:/sbin/modprobe overlay";
 const PROC_FILESYSTEMS_READ = "fs:readFile /proc/filesystems";
 const INSTALLED_DB_READ = "fs:readFile /lib/apk/db/installed";
 const SHELL_PROBE = "fs:access /bin/bash";
-const REBUILT_ID = "f59d9a69-1f62-57e0-a392-6800d3dd021d";
+const MISSING_MKE2FS =
+	"Could not build the Gondolin image for packages [git]: Missing required command: mke2fs (install e2fsprogs)";
 
 /** Lets pending promises run, then checks `condition` by polling: a rebuild reaches its VM only after its build. */
 async function until(condition: () => boolean): Promise<void> {
@@ -52,6 +45,8 @@ const plan = (overrides: Partial<GondolinMounts> = {}): GondolinMounts => ({
 });
 
 const provision = plan({ image: { source: "provision", packages: ["git"] } });
+/** A guest whose package database lists every declared package, so that the image is confirmed. */
+const confirmedGuest = { installedDb: apkInstalledDb("bash", "git") };
 
 /** The prepared image the Session's outcome names, which every image test expects to be ready. */
 function readyImage(session: Session): PreparedImage {
@@ -61,8 +56,8 @@ function readyImage(session: Session): PreparedImage {
 	return imageOutcome.image;
 }
 
-/** The Session with recording fakes; `timeline` interleaves the three dependencies and the guest in call order. */
-function harness(cacheRoot: string) {
+/** The Session with recording fakes; `timeline` interleaves the dependencies and the guest in call order. */
+function harness() {
 	const timeline: string[] = [];
 	const report: SessionReport = { status: vi.fn(), notify: vi.fn() };
 	const statuses = () => vi.mocked(report.status).mock.calls.map(([text, tone]) => [text, tone]);
@@ -80,7 +75,14 @@ function harness(cacheRoot: string) {
 		created.push(recorded);
 		return { ...recorded.io, close: recorded.close } as unknown as VM;
 	});
-	const session = createSession({ createVm, loadPlan, report, workspacePath: "/host/project" });
+	const image = fakeSelectImage();
+	const session = createSession({
+		createVm,
+		loadPlan,
+		selectImage: image.selectImage,
+		report,
+		workspacePath: "/host/project",
+	});
 	return {
 		session,
 		createVm,
@@ -89,40 +91,19 @@ function harness(cacheRoot: string) {
 		timeline,
 		statuses,
 		notices,
+		image,
 		setPlan: (next: GondolinMounts) => {
 			current = next;
 		},
 		setGuest: (options: RecordingGuestOptions) => {
 			guestOptions = options;
 		},
-		cacheRoot,
 	};
 }
 
 describe("session", () => {
-	let root: string;
-
-	beforeEach(async () => {
-		root = await mkdtemp(path.join(tmpdir(), "pi-ironbox-session-"));
-		vi.stubEnv("XDG_CACHE_HOME", path.join(root, "cache"));
-		vi.mocked(buildAssets).mockReset();
-		vi.mocked(buildAssets).mockImplementation(async (config, options) => {
-			// Like Gondolin, the builder reports its progress on stderr only.
-			for (const line of buildOutput("git")) process.stderr.write(`${line}\n`);
-			return writeImageAssets(options.outputDir, config);
-		});
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		vi.unstubAllEnvs();
-		await rm(root, { recursive: true, force: true });
-	});
-
-	const harnessFor = () => harness(path.join(root, "cache", "pi-ironbox"));
-
 	it("starts from no Guest and Gondolin's default image", () => {
-		expect(harnessFor().session.snapshot()).toEqual({
+		expect(harness().session.snapshot()).toEqual({
 			guest: undefined,
 			image: { source: "default" },
 			imageOutcome: undefined,
@@ -130,7 +111,7 @@ describe("session", () => {
 	});
 
 	it("publishes a Guest only once the plan, the VM, the overlays, and the shell are ready", async () => {
-		const h = harnessFor();
+		const h = harness();
 		h.setPlan(plan({ overlays: [mavenCache] }));
 		const guest = await h.session.guest();
 		expect(h.timeline).toEqual([
@@ -161,7 +142,7 @@ describe("session", () => {
 	});
 
 	it("passes the plan's root disk size and mounts to the VM, and no image when none is selected", async () => {
-		const h = harnessFor();
+		const h = harness();
 		const mounts = { "/reference": {} as VirtualProvider };
 		h.setPlan(plan({ rootfsSize: "16G", mounts, readOnlyPaths: ["/reference"] }));
 		await h.session.guest();
@@ -175,19 +156,19 @@ describe("session", () => {
 	});
 
 	it("touches nothing in the guest beyond the shell probe when no overlay is configured", async () => {
-		const h = harnessFor();
+		const h = harness();
 		await h.session.guest();
 		expect(h.timeline).toEqual(["loadPlan", "createVm:pi project", SHELL_PROBE]);
 	});
 
 	it("falls back to BusyBox sh when the guest has no bash", async () => {
-		const h = harnessFor();
+		const h = harness();
 		h.setGuest({ bash: false });
 		expect((await h.session.guest()).shell).toBe("/bin/sh");
 	});
 
 	it("shares one boot among concurrent callers", async () => {
-		const h = harnessFor();
+		const h = harness();
 		const [first, second] = await Promise.all([h.session.guest(), h.session.guest()]);
 		expect(h.createVm).toHaveBeenCalledTimes(1);
 		expect(first).toBe(second);
@@ -197,6 +178,7 @@ describe("session", () => {
 	it.each([
 		["loading the plan", "Invalid Gondolin configuration /host/gondolin.json: readOnlyPaths must be an array"],
 		["creating the VM", "QEMU not found"],
+		["selecting the image", MISSING_MKE2FS],
 		["confirming the packages", 'The prepared image does not contain "git"'],
 		[
 			"finding OverlayFS",
@@ -209,13 +191,17 @@ describe("session", () => {
 	])(
 		"a boot that fails at %s closes the VM, publishes nothing, reports, and the next call tries again",
 		async (step, message) => {
-			const h = harnessFor();
+			const h = harness();
 			switch (step) {
 				case "loading the plan":
 					h.loadPlan.mockRejectedValueOnce(new Error(message));
 					break;
 				case "creating the VM":
 					h.createVm.mockRejectedValueOnce(new Error(message));
+					break;
+				case "selecting the image":
+					h.setPlan(provision);
+					h.image.cues.push({ kind: "fail", message, logPath: "/fake-cache/logs/git.log" });
 					break;
 				case "confirming the packages":
 					h.setPlan(provision);
@@ -239,31 +225,36 @@ describe("session", () => {
 			expect(h.statuses().at(-1)).toEqual(["Gondolin: startup failed", "error"]);
 			expect(h.notices().at(-1)?.[0]).toContain(`Gondolin: startup failed: ${message}`);
 			expect(h.notices().at(-1)?.[1]).toBe("error");
-			if (step === "loading the plan" || step === "creating the VM") {
-				expect(h.createVm).toHaveBeenCalledTimes(step === "creating the VM" ? 1 : 0);
-			}
+			if (step === "loading the plan" || step === "selecting the image") expect(h.createVm).not.toHaveBeenCalled();
 			if (step === "confirming the packages" || step === "finding OverlayFS" || step === "mounting an overlay") {
 				// A VM that was created is closed, and nothing runs in the guest after the failure.
 				expect(h.created[0].close).toHaveBeenCalledTimes(1);
 				expect(h.timeline.slice(h.timeline.indexOf("close"))).toHaveLength(1);
 			}
+			if (step === "selecting the image") {
+				// The failed build's log is what /gondolin image logs shows afterwards.
+				expect(h.session.snapshot().imageOutcome).toMatchObject({
+					status: "failed",
+					logPath: "/fake-cache/logs/git.log",
+				});
+			}
 			if (step === "confirming the packages") {
-				// The image that lacked a package is gone from the cache, and the outcome says which packages.
+				// The outcome says which packages the image lacked.
 				expect(h.session.snapshot().imageOutcome).toMatchObject({ status: "missing", missing: ["git"] });
 			}
 			if (step === "mounting an overlay") expect(h.timeline).not.toContain(SHELL_PROBE);
 
 			// The failure is not sticky: the next call boots from scratch.
-			h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+			h.setGuest(confirmedGuest);
 			expect((await h.session.guest()).shell).toBe("/bin/bash");
 			expect(h.created.at(-1)?.close).not.toHaveBeenCalled();
 		},
 	);
 
 	it("confirms the declared packages in the booted guest before anything else runs there", async () => {
-		const h = harnessFor();
+		const h = harness();
 		h.setPlan(plan({ overlays: [mavenCache], image: provision.image }));
-		h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+		h.setGuest(confirmedGuest);
 		await h.session.guest();
 		expect(h.timeline.indexOf(INSTALLED_DB_READ)).toBeGreaterThan(h.timeline.indexOf("createVm:pi project"));
 		expect(h.timeline.indexOf(INSTALLED_DB_READ)).toBeLessThan(h.timeline.indexOf(OVERLAY_PROBE));
@@ -271,27 +262,28 @@ describe("session", () => {
 	});
 
 	it("boots a selected image as is, without building anything", async () => {
-		const h = harnessFor();
-		const imageDir = path.join(root, "java-dev-image");
-		await writeImageAssets(imageDir, { arch: "x86_64", distro: "alpine" });
+		const h = harness();
+		const imageDir = "/host/java-dev-image";
 		h.setPlan(plan({ image: { source: "image", image: imageDir } }));
 		await h.session.guest();
 		expect(h.createVm.mock.calls[0][0].sandbox).toEqual({ imagePath: imageDir });
 		expect(h.session.snapshot().image).toEqual({ source: "image", image: imageDir });
-		expect(buildAssets).not.toHaveBeenCalled();
+		expect(h.image.builds).toBe(0);
 	});
 
 	it("builds a prepared image the first time, reports the progress, and reuses it after a shutdown", async () => {
-		const h = harnessFor();
+		const h = harness();
 		h.setPlan(provision);
-		h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+		h.setGuest(confirmedGuest);
 		await h.session.guest();
 		const { image, imageOutcome } = h.session.snapshot();
 		expect(image).toEqual({ source: "provision", packages: ["git"] });
 		expect(imageOutcome).toMatchObject({ status: "ready", image: { status: "built", packages: ["git"] } });
 		const { imagePath } = readyImage(h.session);
-		expect(imagePath).toMatch(new RegExp(`^${h.cacheRoot}/images/[0-9a-f]{64}$`));
 		expect(h.createVm.mock.calls[0][0].sandbox).toEqual({ imagePath });
+		// The Session asked for the plan's image, not a rebuild, and reported the build's lines as they came.
+		expect(h.image.calls).toEqual([{ selection: provision.image, force: false }]);
+		expect(h.image.builds).toBe(1);
 		expect(h.notices()[0]).toEqual([
 			"Gondolin: preparing an image with git. Building takes several minutes; the status line shows progress and /gondolin image logs the output.",
 			"info",
@@ -305,42 +297,30 @@ describe("session", () => {
 		await h.session.guest();
 		expect(h.session.snapshot().imageOutcome).toMatchObject({ status: "ready", image: { status: "reused" } });
 		expect(h.createVm.mock.calls[1][0].sandbox).toEqual({ imagePath });
-		expect(buildAssets).toHaveBeenCalledTimes(1);
+		expect(h.image.builds).toBe(1);
 	});
 
 	it("keeps a failed build's log in the image outcome, boots nothing, and builds again on the next call", async () => {
-		const h = harnessFor();
+		const h = harness();
 		h.setPlan(provision);
-		vi.mocked(buildAssets).mockImplementationOnce(async () => {
-			process.stderr.write("Downloading https://dl-cdn.alpinelinux.org/alpine/v3.23/main\n");
-			throw new Error("Missing required command: mke2fs (install e2fsprogs)");
-		});
-		await expect(h.session.guest()).rejects.toThrow(
-			"Could not build the Gondolin image for packages [git]: Missing required command: mke2fs (install e2fsprogs)",
-		);
+		h.image.cues.push({ kind: "fail", message: MISSING_MKE2FS, logPath: "/fake-cache/logs/git.log" });
+		await expect(h.session.guest()).rejects.toThrow(MISSING_MKE2FS);
 		const { image, imageOutcome, guest } = h.session.snapshot();
 		expect(guest).toBeUndefined();
 		expect(image).toEqual({ source: "provision", packages: ["git"] });
-		if (imageOutcome?.status !== "failed") throw new Error("Expected the failed build's outcome");
-		expect(imageOutcome.logPath).toMatch(new RegExp(`^${h.cacheRoot}/logs/[0-9a-f]{64}\\.log$`));
-		expect(await readFile(imageOutcome.logPath, "utf8")).toBe(
-			"Downloading https://dl-cdn.alpinelinux.org/alpine/v3.23/main\n",
-		);
+		expect(imageOutcome).toMatchObject({ status: "failed", logPath: "/fake-cache/logs/git.log" });
 		expect(h.createVm).not.toHaveBeenCalled();
 
-		h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+		h.setGuest(confirmedGuest);
 		await h.session.guest();
 		expect(h.session.snapshot().imageOutcome).toMatchObject({ status: "ready", image: { status: "built" } });
 	});
 
 	it("shortens a long build progress line to the status line's room", async () => {
-		const h = harnessFor();
+		const h = harness();
 		h.setPlan(provision);
-		vi.mocked(buildAssets).mockImplementationOnce(async (config, options) => {
-			process.stderr.write(`${"x".repeat(200)}\n`);
-			return writeImageAssets(options.outputDir, config);
-		});
-		h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+		h.image.cues.push({ kind: "report", lines: ["x".repeat(200)] });
+		h.setGuest(confirmedGuest);
 		await h.session.guest();
 		const [line, tone] = h.statuses().find(([text]) => text?.includes("building image")) ?? [];
 		expect(tone).toBe("accent");
@@ -352,7 +332,7 @@ describe("session", () => {
 	});
 
 	it("shutdown closes the Guest, shows stopping, and leaves no Guest; the next call boots again", async () => {
-		const h = harnessFor();
+		const h = harness();
 		const first = await h.session.guest();
 		await h.session.shutdown();
 		expect(h.created[0].close).toHaveBeenCalledTimes(1);
@@ -368,14 +348,14 @@ describe("session", () => {
 	});
 
 	it("shutdown with no Guest and nothing in flight touches nothing and reports nothing", async () => {
-		const h = harnessFor();
+		const h = harness();
 		await h.session.shutdown();
 		expect(h.createVm).not.toHaveBeenCalled();
 		expect(h.statuses()).toEqual([]);
 	});
 
 	it("shutdown during an in-flight boot closes the VM that boot produces", async () => {
-		const h = harnessFor();
+		const h = harness();
 		let release!: () => void;
 		const creating = new Promise<void>((resolve) => {
 			release = resolve;
@@ -399,15 +379,12 @@ describe("session", () => {
 	});
 	describe("rebuild", () => {
 		it("closes the running Guest, builds the image again, boots the new Guest, and returns it", async () => {
-			const h = harnessFor();
+			const h = harness();
 			h.setPlan(provision);
-			h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+			h.setGuest(confirmedGuest);
 			await h.session.guest();
 			const imagePath = readyImage(h.session).imagePath;
-			vi.mocked(buildAssets).mockImplementationOnce(async (config, options) => {
-				process.stderr.write("Rebuilt on request\n");
-				return writeImageAssets(options.outputDir, config, { buildId: REBUILT_ID, mark: "rebuilt" });
-			});
+			h.image.cues.push({ kind: "report", lines: ["Rebuilt on request"] });
 
 			const rebuilt = await h.session.rebuild();
 
@@ -418,13 +395,11 @@ describe("session", () => {
 			expect(h.timeline.indexOf("createVm:pi project", closedAt)).toBeGreaterThan(closedAt);
 			expect(h.created[1].close).not.toHaveBeenCalled();
 			expect(h.session.snapshot().guest).toBe(rebuilt);
-			expect(h.session.snapshot().imageOutcome).toMatchObject({
-				status: "ready",
-				image: { status: "rebuilt", buildId: REBUILT_ID },
-			});
+			// The image was selected again with a rebuild forced, from the same packages.
+			expect(h.image.calls.at(-1)).toEqual({ selection: provision.image, force: true });
+			expect(h.image.builds).toBe(2);
+			expect(h.session.snapshot().imageOutcome).toMatchObject({ status: "ready", image: { status: "rebuilt" } });
 			expect(readyImage(h.session).imagePath).toBe(imagePath);
-			expect(await readFile(path.join(imagePath, "rootfs.ext4"), "utf8")).toContain("rebuilt");
-			expect(buildAssets).toHaveBeenCalledTimes(2);
 			expect(h.notices().map(([text]) => text)).toContainEqual(
 				expect.stringContaining("Gondolin: rebuilding an image with git."),
 			);
@@ -439,12 +414,12 @@ describe("session", () => {
 		});
 
 		it("builds the plan's current packages, declared after the running Guest booted", async () => {
-			const h = harnessFor();
+			const h = harness();
 			await h.session.guest();
 			h.setPlan(provision);
-			h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+			h.setGuest(confirmedGuest);
 			await h.session.rebuild();
-			expect(buildAssets).toHaveBeenCalledTimes(1);
+			expect(h.image.builds).toBe(1);
 			expect(h.session.snapshot().imageOutcome).toMatchObject({ status: "ready", image: { status: "built" } });
 		});
 
@@ -452,11 +427,12 @@ describe("session", () => {
 			["Gondolin's default image", plan()],
 			["a selected image", plan({ image: { source: "image", image: "/host/java-dev-image" } })],
 		])("refuses with %s declared, before touching the Guest or waiting for anything", async (_name, declared) => {
-			const h = harnessFor();
+			const h = harness();
 			h.setPlan(declared);
 			await h.session.guest();
 			const before = h.session.snapshot().guest;
 			const statusesBefore = h.statuses().length;
+			const selectionsBefore = h.image.calls.length;
 			const waitForIdle = vi.fn(async () => {});
 			await expect(h.session.rebuild(waitForIdle)).rejects.toBeInstanceOf(NothingToRebuildError);
 			await expect(h.session.rebuild(waitForIdle)).rejects.toThrow("does not declare provision.packages");
@@ -464,13 +440,13 @@ describe("session", () => {
 			expect(h.created[0].close).not.toHaveBeenCalled();
 			expect(h.session.snapshot().guest).toBe(before);
 			expect(h.statuses()).toHaveLength(statusesBefore);
-			expect(buildAssets).not.toHaveBeenCalled();
+			expect(h.image.calls).toHaveLength(selectionsBefore);
 		});
 
 		it("waits for the agent to go idle, after a boot in flight has finished", async () => {
-			const h = harnessFor();
+			const h = harness();
 			h.setPlan(provision);
-			h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+			h.setGuest(confirmedGuest);
 			const create = h.createVm.getMockImplementation()!;
 			let release!: () => void;
 			const creating = new Promise<void>((resolve) => {
@@ -498,9 +474,9 @@ describe("session", () => {
 		});
 
 		it("guest() waits for a rebuild and returns the Guest it boots, booting nothing itself", async () => {
-			const h = harnessFor();
+			const h = harness();
 			h.setPlan(provision);
-			h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+			h.setGuest(confirmedGuest);
 			await h.session.guest();
 			const create = h.createVm.getMockImplementation()!;
 			let release!: () => void;
@@ -530,58 +506,51 @@ describe("session", () => {
 		});
 
 		it("joins a rebuild that is already running instead of building again", async () => {
-			const h = harnessFor();
+			const h = harness();
 			h.setPlan(provision);
-			h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+			h.setGuest(confirmedGuest);
 			await h.session.guest();
 			let release!: () => void;
-			const building = new Promise<void>((resolve) => {
+			const hanging = new Promise<void>((resolve) => {
 				release = resolve;
 			});
-			vi.mocked(buildAssets).mockImplementationOnce(async (config, options) => {
-				await building;
-				return writeImageAssets(options.outputDir, config);
-			});
+			h.image.cues.push({ kind: "hang", until: hanging });
 			const first = h.session.rebuild();
-			await until(() => vi.mocked(buildAssets).mock.calls.length === 2);
+			await until(() => h.image.builds === 2);
 			const second = h.session.rebuild();
 			release();
 
 			const [a, b] = await Promise.all([first, second]);
 			expect(a).toBe(b);
-			expect(buildAssets).toHaveBeenCalledTimes(2);
+			expect(h.image.builds).toBe(2);
 			expect(h.created).toHaveLength(2);
 		});
 
 		it("a failed rebuild leaves no Guest, keeps the build's log, and the next guest() boots the still-cached image", async () => {
-			const h = harnessFor();
+			const h = harness();
 			h.setPlan(provision);
-			h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+			h.setGuest(confirmedGuest);
 			await h.session.guest();
 			const imagePath = readyImage(h.session).imagePath;
-			vi.mocked(buildAssets).mockImplementationOnce(async () => {
-				throw new Error("Missing required command: mke2fs (install e2fsprogs)");
-			});
+			h.image.cues.push({ kind: "fail", message: MISSING_MKE2FS, logPath: "/fake-cache/logs/git.log" });
 
-			await expect(h.session.rebuild()).rejects.toThrow(
-				"Could not build the Gondolin image for packages [git]: Missing required command: mke2fs (install e2fsprogs)",
-			);
+			await expect(h.session.rebuild()).rejects.toThrow(MISSING_MKE2FS);
 			expect(h.created[0].close).toHaveBeenCalledTimes(1);
 			const { guest, imageOutcome } = h.session.snapshot();
 			expect(guest).toBeUndefined();
-			expect(imageOutcome).toMatchObject({ status: "failed", logPath: expect.stringMatching(/\.log$/) });
+			expect(imageOutcome).toMatchObject({ status: "failed", logPath: "/fake-cache/logs/git.log" });
 			expect(h.statuses().at(-1)).toEqual(["Gondolin: startup failed", "error"]);
 
 			await h.session.guest();
 			expect(h.session.snapshot().imageOutcome).toMatchObject({ status: "ready", image: { status: "reused" } });
 			expect(readyImage(h.session).imagePath).toBe(imagePath);
-			expect(buildAssets).toHaveBeenCalledTimes(2);
+			expect(h.image.builds).toBe(2);
 		});
 
 		it("shutdown during a rebuild closes the Guest the rebuild boots", async () => {
-			const h = harnessFor();
+			const h = harness();
 			h.setPlan(provision);
-			h.setGuest({ installedDb: apkInstalledDb("bash", "git") });
+			h.setGuest(confirmedGuest);
 			await h.session.guest();
 			const create = h.createVm.getMockImplementation()!;
 			let release!: () => void;

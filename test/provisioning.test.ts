@@ -1,6 +1,7 @@
 // Verify the prepared image without Gondolin's real builder: a fake stands in for buildAssets/verifyAssets and
 // writes verifiable assets, so selecting from the cache, building, confirming in a booted guest, eviction,
-// locking, and failure handling run against the real filesystem.
+// locking, and failure handling run against the real filesystem. Only the stderr capture is exercised with a
+// stand-in that prints to it, as Gondolin does.
 
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,15 +10,16 @@ import {
 	type Architecture,
 	type BuildConfig,
 	type BuildOptions,
+	type BuildResult,
 	verifyAssets as realVerifyAssets,
 	validateBuildConfig,
 } from "@earendil-works/gondolin";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	buildLogPath,
+	captureBuildOutput,
 	detectProvisionTarget,
 	ImageBuildError,
-	type ImageBuilder,
 	type ImageOutcome,
 	type ImageSelection,
 	type PreparedImage,
@@ -27,7 +29,7 @@ import {
 	readBuildLog,
 	selectImage,
 } from "../src/provisioning.ts";
-import { apkInstalledDb, buildOutput, DEFAULT_PACKAGE_LIST, writeImageAssets } from "./image-fixture.ts";
+import { apkInstalledDb, fakeBuilder, writeImageAssets } from "./image-fixture.ts";
 
 const BUILD_ID = "9ec8f6c5-bd1f-5ac8-9bc2-2efd531c2359";
 const REBUILT_ID = "f59d9a69-1f62-57e0-a392-6800d3dd021d";
@@ -38,21 +40,6 @@ const provision = (...packages: string[]): ImageSelection => ({ source: "provisi
 
 /** A booted guest whose /lib/apk/db/installed lists exactly `packages`. */
 const guestWith = (...packages: string[]): ProvisionedGuest => ({ readFile: async () => apkInstalledDb(...packages) });
-
-/** Records what Gondolin's builder is asked to build. */
-function fakeBuilder() {
-	return {
-		buildAssets: vi.fn(async (config: BuildConfig, options: BuildOptions) => {
-			// Like Gondolin, the builder reports its progress on stderr only.
-			const declared = (config.alpine?.rootfsPackages ?? []).filter(
-				(name) => !DEFAULT_PACKAGE_LIST.split(" ").includes(name),
-			);
-			for (const line of buildOutput(...declared)) process.stderr.write(`${line}\n`);
-			return writeImageAssets(options.outputDir, config);
-		}),
-		verifyAssets: vi.fn(realVerifyAssets),
-	} satisfies ImageBuilder;
-}
 
 /** Selects a prepared image and confirms it in a guest that has every package: the image the selection settled on. */
 async function prepared(packages: string[], options: PrepareImageOptions): Promise<PreparedImage> {
@@ -151,8 +138,8 @@ describe("prepared image", () => {
 	});
 
 	it("fails a build with the cause and the log, and publishes nothing", async () => {
-		builder.buildAssets.mockImplementationOnce(async () => {
-			process.stderr.write("Downloading https://dl-cdn.alpinelinux.org/alpine/v3.23/main\n");
+		builder.buildAssets.mockImplementationOnce(async (_config, _options, onLine) => {
+			onLine("Downloading https://dl-cdn.alpinelinux.org/alpine/v3.23/main");
 			throw new Error("Missing required command: mke2fs (install e2fsprogs)");
 		});
 		const failure = await selectImage(provision("git"), { cacheDir, builder }).then(
@@ -190,28 +177,40 @@ describe("prepared image", () => {
 		expect(await readdir(path.join(cacheDir, "staging")).catch(() => [])).toEqual([]);
 	});
 
-	it("keeps Gondolin's build output as the log, reports each line, and leaves stderr as it was", async () => {
-		builder.buildAssets.mockImplementationOnce(async (config, options) => {
-			process.stderr.write("Installing rootfs packages: git\n");
-			process.stderr.write(Buffer.from("Creating rootfs ext4"));
-			process.stderr.write(" image...\n");
+	it("keeps the builder's lines as the log and reports each one as it completes", async () => {
+		const lines = ["Installing rootfs packages: git", "Creating rootfs ext4 image..."];
+		builder.buildAssets.mockImplementationOnce(async (config, options, onLine) => {
+			for (const line of lines) onLine(line);
 			return writeImageAssets(options.outputDir, config);
 		});
-		// Pi draws its interface on the terminal, so the build's raw output must not reach it.
-		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 		const onProgress = vi.fn();
+		const image = await prepared(["git"], { cacheDir, builder, onProgress });
+		expect(await readFile(image.logPath, "utf8")).toBe(`${lines.join("\n")}\n`);
+		expect(onProgress.mock.calls.map(([line]) => line)).toEqual(lines);
+	});
+
+	it("hands a build's stderr over as complete lines, flushes a trailing partial line, and restores stderr", async () => {
+		// Pi draws its interface on the terminal, so the stand-in's raw output must not reach it.
+		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 		try {
-			const image = await prepared(["git"], { cacheDir, builder, onProgress });
-			expect(await readFile(image.logPath, "utf8")).toBe(
-				"Installing rootfs packages: git\nCreating rootfs ext4 image...\n",
-			);
-			expect(onProgress.mock.calls.map(([line]) => line)).toEqual([
-				"Installing rootfs packages: git",
-				"Creating rootfs ext4 image...",
-			]);
+			const lines: string[] = [];
+			const captured = captureBuildOutput(async () => {
+				process.stderr.write("Installing rootfs packages: git\n");
+				process.stderr.write(Buffer.from("Creating rootfs ext4"));
+				// A line is handed over as soon as it is complete, not once the build ends.
+				expect(lines).toEqual(["Installing rootfs packages: git"]);
+				process.stderr.write(" image...\n");
+				process.stderr.write("Build complete!");
+				return { manifest: { buildId: BUILD_ID } } as BuildResult;
+			});
+			const result = await captured({} as BuildConfig, {} as BuildOptions, (line) => lines.push(line));
+			expect(result.manifest.buildId).toBe(BUILD_ID);
+			expect(lines).toEqual(["Installing rootfs packages: git", "Creating rootfs ext4 image...", "Build complete!"]);
+			// The build's output stayed out of the terminal, and stderr is Pi's again afterwards.
 			expect(stderr).not.toHaveBeenCalled();
+			expect(process.stderr.write).toBe(stderr);
 			process.stderr.write("after the build\n");
-			expect(stderr).toHaveBeenCalledWith("after the build\n");
+			expect(stderr).toHaveBeenCalledTimes(1);
 		} finally {
 			stderr.mockRestore();
 		}
@@ -245,26 +244,28 @@ describe("prepared image", () => {
 		const hasStarted = new Promise<void>((resolve) => {
 			started = resolve;
 		});
-		builder.buildAssets.mockImplementationOnce(async (config, options) => {
+		builder.buildAssets.mockImplementationOnce(async (config, options, onLine) => {
 			started();
 			await building;
-			return build(config, options);
+			return build(config, options, onLine);
 		});
 		const onLocked = vi.fn();
-		const sessions = [
-			prepared(["git"], { cacheDir, builder }),
-			prepared(["git"], { cacheDir, builder, onLocked }),
-			prepared(["git"], { cacheDir, builder }),
-		];
-		// Fails fast if the build never gets going instead of waiting for a start that cannot come.
-		await Promise.race([hasStarted, ...sessions]);
+		// Whichever session takes the lock builds, so the others start only once it holds the lock: the build is
+		// theirs to wait for. Fails fast if the build never gets going instead of waiting for a start that cannot come.
+		const first = prepared(["git"], { cacheDir, builder });
+		await Promise.race([hasStarted, first]);
+		const waiting = [prepared(["git"], { cacheDir, builder, onLocked }), prepared(["git"], { cacheDir, builder })];
 		finishBuild();
 
-		expect((await Promise.all(sessions)).map((image) => image.status)).toEqual(["built", "reused", "reused"]);
+		expect((await Promise.all([first, ...waiting])).map((image) => image.status)).toEqual([
+			"built",
+			"reused",
+			"reused",
+		]);
 		expect(builder.buildAssets).toHaveBeenCalledTimes(1);
-		// The wait is announced once, with the holder's identity.
+		// The wait is announced once, with the holder's process.
 		expect(onLocked).toHaveBeenCalledTimes(1);
-		expect(onLocked).toHaveBeenCalledWith({ pid: process.pid, startedAt: expect.any(String) });
+		expect(onLocked).toHaveBeenCalledWith({ pid: process.pid });
 		expect(await readdir(path.join(cacheDir, "locks"))).toEqual([]);
 	});
 
@@ -436,8 +437,8 @@ describe("build log", () => {
 
 	it("reads the log of a failed build, the last 30 lines by default", async () => {
 		const lines = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`);
-		builder.buildAssets.mockImplementationOnce(async () => {
-			for (const line of lines) process.stderr.write(`${line}\n`);
+		builder.buildAssets.mockImplementationOnce(async (_config, _options, onLine) => {
+			for (const line of lines) onLine(line);
 			throw new Error("Missing required command: mke2fs (install e2fsprogs)");
 		});
 		const failure = await selectImage(provision("git"), { cacheDir, builder }).then(

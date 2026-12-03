@@ -6,13 +6,15 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { discoverAndLoadExtensions } from "@earendil-works/pi-coding-agent";
-import gondolinExtension from "../dist/index.js";
+import gondolinExtension, * as entry from "../dist/index.js";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const toolNames = ["bash", "edit", "find", "grep", "ls", "read", "write"];
 const eventNames = ["before_agent_start", "session_shutdown", "session_start", "user_bash"];
 
 test("the built ESM export registers the tools, command, and lifecycle hooks", () => {
+	// The factory tests build the extension over fakes with is exported beside the default that binds production.
+	assert.equal(typeof entry.createExtension, "function");
 	const tools = [];
 	const commands = [];
 	const events = [];

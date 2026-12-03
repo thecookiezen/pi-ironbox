@@ -45,12 +45,12 @@ pi-ironbox/
 ├── package.json             # Pi manifest, runtime dependency, build scripts
 ├── package-lock.json        # Independent dependency lockfile
 ├── src/
-│   ├── index.ts             # Default ExtensionAPI factory: Pi's tools, command, and events over the Guest
+│   ├── index.ts             # Extension factory and its production wiring: Pi's tools, command, and events over the Guest
 │   ├── guest.ts             # The Guest's files: path rule, file operations, shell, and search over a VM
 │   ├── session.ts           # The Guest's lifecycle: boot, shutdown, rebuild, and what it publishes
 │   ├── mounts.ts            # Global configuration, mount validation, and overlay plans
 │   ├── overlays.ts          # Guest-side OverlayFS initialization
-│   ├── provisioning.ts      # Image selection; the prepared image's cache, confirmation, and eviction
+│   ├── provisioning.ts      # Image selection and its Gondolin adapter; the prepared image's cache, confirmation, and eviction
 │   └── lock.ts              # Cross-process lock over a lock file
 ├── dist/                    # Generated ESM and declarations (not committed)
 ├── test/

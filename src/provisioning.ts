@@ -28,7 +28,7 @@ import {
 	loadGuestAssets,
 	verifyAssets,
 } from "@earendil-works/gondolin";
-import { type LockHolder, withFileLock } from "./lock.ts";
+import { withFileLock } from "./lock.ts";
 
 export type ImageSelection =
 	| { source: "default" }
@@ -103,11 +103,43 @@ export type ProvisionTarget = {
 };
 
 export type ImageBuilder = {
-	buildAssets(config: BuildConfig, options: BuildOptions): Promise<BuildResult>;
+	buildAssets(config: BuildConfig, options: BuildOptions, onLine: (line: string) => void): Promise<BuildResult>;
 	verifyAssets(assetDir: string): boolean;
 };
 
-const gondolinBuilder: ImageBuilder = { buildAssets, verifyAssets };
+export function captureBuildOutput(
+	build: (config: BuildConfig, options: BuildOptions) => Promise<BuildResult>,
+): (config: BuildConfig, options: BuildOptions, onLine: (line: string) => void) => Promise<BuildResult> {
+	return async (config, options, onLine) => {
+		const original = process.stderr.write;
+		let pending = "";
+		process.stderr.write = ((chunk: unknown, encoding?: unknown) => {
+			pending += decode(chunk, encoding);
+			for (let end = pending.indexOf("\n"); end !== -1; end = pending.indexOf("\n")) {
+				onLine(pending.slice(0, end));
+				pending = pending.slice(end + 1);
+			}
+			return true;
+		}) as typeof process.stderr.write;
+		try {
+			return await build(config, options);
+		} finally {
+			process.stderr.write = original;
+			if (pending) onLine(pending);
+		}
+	};
+}
+
+function decode(chunk: unknown, encoding: unknown): string {
+	if (typeof chunk === "string") {
+		return typeof encoding === "string" && encoding !== "utf8" && encoding !== "utf-8"
+			? Buffer.from(chunk, encoding as BufferEncoding).toString("utf8")
+			: chunk;
+	}
+	return Buffer.from(chunk as Uint8Array).toString("utf8");
+}
+
+const gondolinBuilder: ImageBuilder = { buildAssets: captureBuildOutput(buildAssets), verifyAssets };
 
 export type PreparedImage = {
 	imagePath: string;
@@ -140,13 +172,20 @@ export type ImageToBoot =
 			confirm(guest: ProvisionedGuest): Promise<ImageOutcome>;
 	  };
 
-export type PrepareImageOptions = {
+/** What a Session decides each time it selects an image: whether to rebuild, and where its reporting goes. */
+export type SelectImageOptions = {
+	force?: boolean;
+	onProgress?: (line: string) => void;
+	/** Another Pi session holds the build lock for this image. */
+	onLocked?: (holder: { pid: number }) => void;
+};
+
+export type SelectImage = (selection: ImageSelection, options: SelectImageOptions) => Promise<ImageToBoot>;
+
+export type PrepareImageOptions = SelectImageOptions & {
 	cacheDir: string;
 	target?: ProvisionTarget;
-	force?: boolean;
 	builder?: ImageBuilder;
-	onProgress?: (line: string) => void;
-	onLocked?: (holder: LockHolder) => void;
 	lockWaitMs?: number;
 };
 
@@ -230,6 +269,10 @@ export async function selectImage(selection: ImageSelection, options: PrepareIma
 	}
 }
 
+export function gondolinSelectImage(selection: ImageSelection, options: SelectImageOptions): Promise<ImageToBoot> {
+	return selectImage(selection, { ...options, cacheDir: imageCacheDirectory() });
+}
+
 async function confirmImage(image: PreparedImage, guest: ProvisionedGuest): Promise<ImageOutcome> {
 	try {
 		await verifyProvisionedPackages(guest, image.packages);
@@ -244,7 +287,6 @@ async function confirmImage(image: PreparedImage, guest: ProvisionedGuest): Prom
 export function buildLogPath(outcome: ImageOutcome): string {
 	return outcome.status === "failed" ? outcome.logPath : outcome.image.logPath;
 }
-
 
 export async function readBuildLog(outcome: ImageOutcome, lines = BUILD_LOG_TAIL_LINES): Promise<string[] | undefined> {
 	const log = await readFile(buildLogPath(outcome), "utf8").catch(() => undefined);
@@ -296,7 +338,7 @@ async function prepareImage(packages: readonly string[], options: PrepareImageOp
 		plan.lockPath,
 		{
 			activity: `building the Gondolin image for packages [${declared.join(", ")}]`,
-			onLocked: options.onLocked,
+			onLocked: (holder) => options.onLocked?.({ pid: holder.pid }),
 			waitMs: options.lockWaitMs,
 		},
 		async () => {
@@ -320,9 +362,9 @@ async function buildAndPublish(plan: ImagePlan, options: PrepareImageOptions): P
 	let replacing = false;
 	let builtAt = "";
 	try {
-		// Gondolin reports progress on stderr only, so the build's output becomes the log.
-		const { manifest } = await withBuildLog(logPath, options.onProgress, () =>
-			builder.buildAssets(config, { outputDir: stagingDir, verbose: true }),
+		// Gondolin reports progress on stderr only; its builder hands those lines over as they complete.
+		const { manifest } = await withBuildLog(logPath, options.onProgress, (onLine) =>
+			builder.buildAssets(config, { outputDir: stagingDir, verbose: true }, onLine),
 		);
 		builtAt = new Date().toISOString();
 		if (!builder.verifyAssets(stagingDir)) {
@@ -384,40 +426,25 @@ async function removeStagedBuilds(plan: ImagePlan): Promise<void> {
 async function withBuildLog<T>(
 	logPath: string,
 	report: ((line: string) => void) | undefined,
-	build: () => Promise<T>,
+	build: (onLine: (line: string) => void) => Promise<T>,
 ): Promise<T> {
 	await mkdir(path.dirname(logPath), { recursive: true });
 	const log = await open(logPath, "w");
-	const original = process.stderr.write;
-	let pending = "";
-	const writeLine = (line: string) => {
-		void log.write(`${line}\n`);
+	// Writes to one handle may complete out of order, so each line waits for the one before it.
+	let writes: Promise<unknown> = Promise.resolve();
+	const onLine = (line: string) => {
+		writes = writes.then(() => log.write(`${line}\n`));
 		report?.(line);
 	};
-	process.stderr.write = ((chunk: unknown, encoding?: unknown) => {
-		pending += decode(chunk, encoding);
-		for (let end = pending.indexOf("\n"); end !== -1; end = pending.indexOf("\n")) {
-			writeLine(pending.slice(0, end));
-			pending = pending.slice(end + 1);
-		}
-		return true;
-	}) as typeof process.stderr.write;
 	try {
-		return await build();
+		return await build(onLine);
 	} finally {
-		process.stderr.write = original;
-		if (pending) writeLine(pending);
-		await log.close();
+		try {
+			await writes;
+		} finally {
+			await log.close();
+		}
 	}
-}
-
-function decode(chunk: unknown, encoding: unknown): string {
-	if (typeof chunk === "string") {
-		return typeof encoding === "string" && encoding !== "utf8" && encoding !== "utf-8"
-			? Buffer.from(chunk, encoding as BufferEncoding).toString("utf8")
-			: chunk;
-	}
-	return Buffer.from(chunk as Uint8Array).toString("utf8");
 }
 
 async function tail(logPath: string): Promise<string> {

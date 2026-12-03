@@ -1,12 +1,13 @@
 // Exercise the extension as Pi loads it, without a VM: every registered tool reaches the Session's Guest and its
 // files, the command and the system prompt describe the Guest, and the image commands drive the Session. The
-// files themselves are guest.test.ts's; `VM.create` is replaced by a recording guest.
+// files themselves are guest.test.ts's. The extension is built by `createExtension` over a recording guest and
+// the real image selection over a real cache directory, with a fake builder: nothing is mocked at the module.
 
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildAssets, VM } from "@earendil-works/gondolin";
+import type { VM, VMOptions } from "@earendil-works/gondolin";
 import type {
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
@@ -21,15 +22,10 @@ import type {
 	UserBashEventResult,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import gondolinExtension from "../src/index.ts";
+import { createExtension } from "../src/index.ts";
+import { selectImage } from "../src/provisioning.ts";
 import { recordingGuest } from "./guest-fixture.ts";
-import { apkInstalledDb, buildOutput, writeImageAssets } from "./image-fixture.ts";
-
-// Gondolin's real builder needs host tooling and network access; the suites that prepare images get a fake.
-vi.mock("@earendil-works/gondolin", async (importOriginal) => ({
-	...(await importOriginal<typeof import("@earendil-works/gondolin")>()),
-	buildAssets: vi.fn(),
-}));
+import { apkInstalledDb, fakeBuilder, writeImageAssets } from "./image-fixture.ts";
 
 const OVERLAY_TARGET = "/root/.m2/repository";
 /** What the guest holds in every test: the project file, and an overlay's merged view once it is mounted. */
@@ -49,8 +45,12 @@ describe("Gondolin tool routing and Pi wiring", () => {
 	let beforeAgentStart: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>;
 	let userBash: ExtensionHandler<UserBashEvent, UserBashEventResult>;
 	let sessionShutdown: (event: unknown, ctx: ExtensionContext) => Promise<void>;
-	/** The guest `VM.create` returns; a test replaces it before the first tool call to change what the guest holds. */
+	/** The guest the VM factory returns; a test replaces it before the first tool call to change what the guest holds. */
 	let guest: ReturnType<typeof recordingGuest>;
+	/** The VM factory handed to the extension; what it was asked to boot is what the tests inspect. */
+	let createVm: ReturnType<typeof vi.fn<(options: VMOptions) => Promise<VM>>>;
+	let builder: ReturnType<typeof fakeBuilder>;
+	const cacheRoot = () => path.join(root, "cache", "pi-ironbox");
 
 	beforeEach(async () => {
 		root = await mkdtemp(path.join(tmpdir(), "pi-ironbox-tools-"));
@@ -65,9 +65,14 @@ describe("Gondolin tool routing and Pi wiring", () => {
 		vi.stubEnv("PI_CODING_AGENT_DIR", root);
 		vi.spyOn(process, "cwd").mockReturnValue(workspace);
 		guest = recordingGuest({ files: GUEST_FILES });
-		vi.spyOn(VM, "create").mockImplementation(async () => ({ ...guest.io, close: guest.close }) as unknown as VM);
+		createVm = vi.fn(async () => ({ ...guest.io, close: guest.close }) as unknown as VM);
+		builder = fakeBuilder();
 		tools = new Map();
-		gondolinExtension({
+		createExtension({
+			createVm,
+			// The real selection and cache, so that /gondolin sees real outcomes; only the builder is a fake.
+			selectImage: (selection, options) => selectImage(selection, { ...options, cacheDir: cacheRoot(), builder }),
+		})({
 			registerTool: (tool: ToolDefinition) => {
 				tools.set(tool.name, tool);
 			},
@@ -211,13 +216,12 @@ describe("Gondolin tool routing and Pi wiring", () => {
 
 	// The suite above covers sessions on Gondolin's default image; these start from a selected or prepared one.
 	describe("images", () => {
-		const cacheRoot = () => path.join(root, "cache", "pi-ironbox");
 		/** Starts a session through a tool call, optionally with a UI to report to. */
 		const start = (ctx = context()) =>
 			tools
 				.get("find")!
 				.execute("test-call", { pattern: "*.ts" }, undefined, undefined, ctx as unknown as ExtensionToolContext);
-		const vmOptions = (call: number) => vi.mocked(VM.create).mock.calls[call][0]!;
+		const vmOptions = (call: number) => createVm.mock.calls[call][0]!;
 		const lastNotice = (ctx: ExtensionContext, type?: string) =>
 			vi
 				.mocked(ctx.ui.notify)
@@ -230,27 +234,18 @@ describe("Gondolin tool routing and Pi wiring", () => {
 			guest = recordingGuest({ files: GUEST_FILES, installedDb: apkInstalledDb("musl", "bash", ...packages) });
 		};
 
-		beforeEach(() => {
-			vi.stubEnv("XDG_CACHE_HOME", path.join(root, "cache"));
-			vi.mocked(buildAssets).mockReset();
-			vi.mocked(buildAssets).mockImplementation(async (config, options) => {
-				for (const line of buildOutput("git", "openjdk21")) process.stderr.write(`${line}\n`);
-				return writeImageAssets(options.outputDir, config);
-			});
-		});
-
 		it("starts nothing on load and boots the prepared image that gondolin.json declares on the first tool call", async () => {
 			await writeFile(
 				path.join(root, "gondolin.json"),
 				JSON.stringify({ provision: { packages: ["openjdk21", "git"] } }),
 			);
 			// Loading the extension built nothing and started nothing: invocations without a session stay cheap.
-			expect(buildAssets).not.toHaveBeenCalled();
-			expect(VM.create).not.toHaveBeenCalled();
+			expect(builder.buildAssets).not.toHaveBeenCalled();
+			expect(createVm).not.toHaveBeenCalled();
 
 			bootedImage("git", "openjdk21");
 			await start();
-			expect(buildAssets).toHaveBeenCalledTimes(1);
+			expect(builder.buildAssets).toHaveBeenCalledTimes(1);
 			// The configuration file's directory and the real loader feed the Session.
 			expect(vmOptions(0).sandbox?.imagePath).toMatch(new RegExp(`^${cacheRoot()}/images/[0-9a-f]{64}$`));
 			expect(await readFile(path.join(vmOptions(0).sandbox?.imagePath as string, "manifest.json"), "utf8")).toContain(
@@ -260,14 +255,14 @@ describe("Gondolin tool routing and Pi wiring", () => {
 
 		it("reports a failed build on the UI and boots nothing", async () => {
 			await writeFile(path.join(root, "gondolin.json"), JSON.stringify({ provision: { packages: ["git"] } }));
-			vi.mocked(buildAssets).mockImplementationOnce(async () => {
+			builder.buildAssets.mockImplementationOnce(async () => {
 				throw new Error("Missing required command: mke2fs (install e2fsprogs)");
 			});
 			const ctx = context();
 			await expect(start(ctx)).rejects.toThrow(
 				"Could not build the Gondolin image for packages [git]: Missing required command: mke2fs (install e2fsprogs)",
 			);
-			expect(VM.create).not.toHaveBeenCalled();
+			expect(createVm).not.toHaveBeenCalled();
 			// The report is bound to the tool call's context: the Session's failure reaches the UI.
 			expect(lastNotice(ctx, "error")).toContain("Could not build the Gondolin image for packages [git]");
 			expect(lastNotice(ctx, "error")).toContain(`Build log: ${path.join(cacheRoot(), "logs")}`);
@@ -285,7 +280,7 @@ describe("Gondolin tool routing and Pi wiring", () => {
 			await sessionShutdown(undefined, context());
 			await start();
 			expect(vmOptions(1).sandbox).toEqual({ imagePath: "java-dev:latest" });
-			expect(buildAssets).not.toHaveBeenCalled();
+			expect(builder.buildAssets).not.toHaveBeenCalled();
 		});
 
 		it("shows the selected image and the cache status in /gondolin", async () => {
@@ -306,7 +301,7 @@ describe("Gondolin tool routing and Pi wiring", () => {
 			bootedImage("git");
 			await sessionShutdown(undefined, context());
 			const text = await status();
-			const imagePath = vmOptions(vi.mocked(VM.create).mock.calls.length - 1).sandbox?.imagePath as string;
+			const imagePath = vmOptions(createVm.mock.calls.length - 1).sandbox?.imagePath as string;
 			const logPath = path.join(cacheRoot(), "logs", `${path.basename(imagePath)}.log`);
 			expect(text).toContain(`Image: ${imagePath} (built this session for [git]; log: ${logPath})`);
 			await sessionShutdown(undefined, context());
@@ -320,7 +315,7 @@ describe("Gondolin tool routing and Pi wiring", () => {
 			bootedImage("git");
 			await start();
 			const imagePath = vmOptions(0).sandbox?.imagePath as string;
-			vi.mocked(buildAssets).mockImplementationOnce(async (config, options) =>
+			builder.buildAssets.mockImplementationOnce(async (config, options) =>
 				writeImageAssets(options.outputDir, config, { buildId: REBUILT_ID, mark: "rebuilt" }),
 			);
 			const ctx = { ...context(), waitForIdle: vi.fn(async () => {}) };
@@ -344,7 +339,7 @@ describe("Gondolin tool routing and Pi wiring", () => {
 				`Nothing to rebuild: ${path.join(root, "gondolin.json")} does not declare provision.packages.`,
 			);
 			expect(ctx.waitForIdle).not.toHaveBeenCalled();
-			expect(buildAssets).not.toHaveBeenCalled();
+			expect(builder.buildAssets).not.toHaveBeenCalled();
 			expect(guest.timeline).not.toContain("close");
 		});
 
@@ -364,16 +359,16 @@ describe("Gondolin tool routing and Pi wiring", () => {
 
 		it("keeps the output of a failed build available without starting a VM for it", async () => {
 			await writeFile(path.join(root, "gondolin.json"), JSON.stringify({ provision: { packages: ["git"] } }));
-			vi.mocked(buildAssets).mockImplementationOnce(async () => {
-				process.stderr.write("Downloading https://dl-cdn.alpinelinux.org/alpine/v3.23/main\n");
+			builder.buildAssets.mockImplementationOnce(async (_config, _options, onLine) => {
+				onLine("Downloading https://dl-cdn.alpinelinux.org/alpine/v3.23/main");
 				throw new Error("Missing required command: mke2fs (install e2fsprogs)");
 			});
 			await expect(start(context())).rejects.toThrow("mke2fs");
-			vi.mocked(VM.create).mockClear();
+			createVm.mockClear();
 			const ctx = context();
 			await command.handler("image logs", ctx as unknown as ExtensionCommandContext);
 			expect(lastNotice(ctx)).toContain("Downloading https://dl-cdn.alpinelinux.org/alpine/v3.23/main");
-			expect(VM.create).not.toHaveBeenCalled();
+			expect(createVm).not.toHaveBeenCalled();
 		});
 
 		it("keeps the build log of an image that was removed from the cache for lacking a package", async () => {
@@ -383,7 +378,7 @@ describe("Gondolin tool routing and Pi wiring", () => {
 			await expect(start(context())).rejects.toThrow('The prepared image does not contain "git"');
 			const imagePath = vmOptions(0).sandbox?.imagePath as string;
 			expect(existsSync(imagePath)).toBe(false);
-			vi.mocked(VM.create).mockClear();
+			createVm.mockClear();
 
 			const ctx = context();
 			await command.handler("image logs", ctx as unknown as ExtensionCommandContext);
@@ -393,14 +388,14 @@ describe("Gondolin tool routing and Pi wiring", () => {
 				`Build log: ${path.join(cacheRoot(), "logs", `${path.basename(imagePath)}.log`)}`,
 			);
 			expect(lastNotice(ctx)).toContain("Installing rootfs packages:");
-			expect(VM.create).not.toHaveBeenCalled();
+			expect(createVm).not.toHaveBeenCalled();
 		});
 
 		it("explains the arguments it understands and starts nothing for an unknown one", async () => {
 			const ctx = context();
 			await command.handler("image", ctx as unknown as ExtensionCommandContext);
 			expect(lastNotice(ctx, "warning")).toBe("Usage: /gondolin [image rebuild | image logs]");
-			expect(VM.create).not.toHaveBeenCalled();
+			expect(createVm).not.toHaveBeenCalled();
 		});
 
 		it("says when there is no build log to show", async () => {
