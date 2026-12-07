@@ -32,7 +32,7 @@ const CRITICAL_GUEST_PATHS = [
 	"/var",
 ];
 // Configuration keys below `gondolin.json`; anything else is refused rather than ignored.
-const CONFIG_KEYS = ["readOnlyPaths", "rootfsSize", "overlays", "image", "provision"];
+const CONFIG_KEYS = ["readOnlyPaths", "rootfsSize", "overlays", "image", "provision", "keepVmAlive"];
 const OVERLAY_KEYS = ["name", "lowerPaths", "guestPath"];
 // The name becomes a guest path segment and part of a comma-separated mount option.
 const OVERLAY_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -64,6 +64,8 @@ export type GondolinMounts = {
 	rootfsSize: string;
 	overlays: OverlayPlan[];
 	image: ImageSelection;
+	/** Whether Pi processes in the workspace share one VM instead of booting one each; see peers.ts. */
+	keepVmAlive: boolean;
 };
 
 /** Load extra read-only directories and overlays; a missing configuration keeps the workspace-only default. */
@@ -74,7 +76,14 @@ export async function loadGondolinMounts(localCwd: string, configPath: string): 
 	};
 	const content = await readConfiguration(configPath);
 	if (content === undefined)
-		return { mounts, readOnlyPaths: [], rootfsSize: "8G", overlays: [], image: { source: "default" } };
+		return {
+			mounts,
+			readOnlyPaths: [],
+			rootfsSize: "8G",
+			overlays: [],
+			image: { source: "default" },
+			keepVmAlive: false,
+		};
 	try {
 		// Trust boundary: this JSON is user-authored configuration.
 		return await planMounts(JSON.parse(content), localCwd, mounts);
@@ -106,6 +115,7 @@ async function planMounts(
 	const image = await loadImageSelection(settings);
 	const readOnlyPaths = await loadReadOnlyPaths(settings, localCwd, mounts);
 	const overlays = await loadOverlays(settings, readOnlyPaths);
+	const keepVmAlive = loadKeepVmAlive(settings);
 	// Only the internal lower path is registered; the merged target must be resolved by the guest
 	// so that file tools and shell commands observe the same overlay.
 	for (const { lowerLayers } of overlays) {
@@ -113,7 +123,7 @@ async function planMounts(
 			mounts[layer.mountPath] = new ReadonlyProvider(new RealFSProvider(layer.hostPath));
 		}
 	}
-	return { mounts, readOnlyPaths, rootfsSize, overlays, image };
+	return { mounts, readOnlyPaths, rootfsSize, overlays, image, keepVmAlive };
 }
 
 /** The parsed configuration as an object with only supported keys. */
@@ -134,6 +144,13 @@ function loadRootfsSize(settings: object): string {
 		throw new Error('rootfsSize must be a positive integer byte count or a size with K/M/G/T suffix, such as "8G"');
 	}
 	return rootfsSize;
+}
+
+/** Whether Pi processes of the workspace share one VM, off when not configured. */
+function loadKeepVmAlive(settings: object): boolean {
+	const input: unknown = "keepVmAlive" in settings ? settings.keepVmAlive : false;
+	if (typeof input !== "boolean") throw new Error("keepVmAlive must be a boolean");
+	return input;
 }
 
 /** Registers a read-only mount for each configured directory and returns their guest paths. */

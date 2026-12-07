@@ -84,7 +84,8 @@ async function lockHolder(lockPath: string): Promise<LockHolder | undefined> {
 	return undefined;
 }
 
-function isAlive(pid: number): boolean {
+/** Whether a process of this user exists: a lock or a registry entry it left behind is not stale while it does. */
+export function isAlive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
 		return true;
