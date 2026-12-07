@@ -55,3 +55,15 @@ _Avoid_: VM path, sandbox path
 **Host path**:
 A path on the host running Pi, as opposed to a **Guest path**.
 _Avoid_: local path, real path
+
+**Kept VM**:
+A Gondolin VM that outlives the **Session** that booted it, so that other Pi sessions in the same **Workspace** and later runtimes of the same process use it instead of booting one. Only `keepVmAlive` asks for it.
+_Avoid_: shared VM, persistent VM, daemon
+
+**Owner**:
+The Pi process that booted a **Kept VM** and keeps it running. The VM ends when the owner quits.
+_Avoid_: host, server, primary
+
+**Joiner**:
+A Pi process that runs its **Guest** in a **Kept VM** the **Owner** keeps, instead of booting one. It detaches from the VM without ending it.
+_Avoid_: client, attacher, secondary, follower

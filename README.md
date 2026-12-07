@@ -4,7 +4,7 @@
 
 A standalone [Pi](https://github.com/earendil-works/pi) extension that runs `read`, `write`, `edit`, `bash`, `find`, `grep`, `ls`, and user shell commands (`!` / `!!`) inside a local [Gondolin](https://github.com/earendil-works/gondolin) micro-VM.
 
-The host working directory is mounted read-write at `/workspace`. Changes there write through to the host. Additional host directories can be mounted read-only, or exposed through overlays that combine read-only host content with a writable view whose changes stay inside the VM. Alpine packages declared in the configuration are built into a prepared guest image once and available in every session. The VM uses a temporary copy-on-write root disk and is closed on session shutdown or reload.
+The host working directory is mounted read-write at `/workspace`. Changes there write through to the host. Additional host directories can be mounted read-only, or exposed through overlays that combine read-only host content with a writable view whose changes stay inside the VM. Alpine packages declared in the configuration are built into a prepared guest image once and available in every session. The VM uses a temporary copy-on-write root disk and is closed on session shutdown or reload, unless [`keepVmAlive`](#sharing-one-vm-between-pi-sessions) keeps it up for other Pi sessions in the directory.
 
 ## Requirements
 
@@ -48,6 +48,9 @@ pi-ironbox/
 │   ├── index.ts             # Extension factory and its production wiring: Pi's tools, command, and events over the Guest
 │   ├── guest.ts             # The Guest's files: path rule, file operations, shell, and search over a VM
 │   ├── session.ts           # The Guest's lifecycle: boot, shutdown, rebuild, and what it publishes
+│   ├── peers.ts             # Which Pi process boots the VM for a workspace and which joins it: the registry and its election
+│   ├── joiner.ts            # A joined VM: the owner's guest over Gondolin's session IPC, and the configured mounts from the host
+│   ├── kept.ts              # The VMs a Pi process keeps for its next runtime across /reload
 │   ├── mounts.ts            # Global configuration, mount validation, and overlay plans
 │   ├── overlays.ts          # Guest-side OverlayFS initialization
 │   ├── provisioning.ts      # Image selection and its Gondolin adapter; the prepared image's cache, confirmation, and eviction
@@ -60,6 +63,9 @@ pi-ironbox/
 │   ├── guest.test.ts         # Path rule, file operations, shell, find, and grep over a recording guest
 │   ├── guest-fixture.ts      # The recording guest shared by the tool, guest, and session suites
 │   ├── session.test.ts       # Boot order, failures, shutdown, and rebuild with fake dependencies
+│   ├── kept-vm.test.ts       # keepVmAlive through the extension: boot or join, kept across a replaced runtime, lost with its owner
+│   ├── peers.test.ts         # The registry: who boots, who joins, and what a joiner reaches, over real files with Gondolin's IPC faked
+│   ├── peers-fixture.ts      # In-memory peers, and Gondolin's session registry and attach IPC as fakes
 │   ├── provisioning.test.ts   # Image selection, cache, locking, publishing, confirmation, and eviction with a fake builder
 │   ├── image-fixture.ts       # Fake guest images and package databases shared by the suites
 │   ├── overlay-mount.test.ts # Real OverlayFS mounts (opt-in, needs root)
@@ -107,7 +113,7 @@ Configuration is loaded when the VM starts. Restart Pi or use `/reload` after ch
 
 ## Overlays: writable views of read-only host directories
 
-Build tools often need a writable directory even when most of its content already exists on the host. An overlay exposes one or more host directories as read-only lower layers and mounts a writable merged view at a guest path. New files, modifications, deletions, and renames affect only a guest-local upper layer on the temporary root disk. Host files are never changed, and the changes disappear when the VM closes, including on `/reload`.
+Build tools often need a writable directory even when most of its content already exists on the host. An overlay exposes one or more host directories as read-only lower layers and mounts a writable merged view at a guest path. New files, modifications, deletions, and renames affect only a guest-local upper layer on the temporary root disk. Host files are never changed, and the changes disappear when the VM closes, including on `/reload` unless [`keepVmAlive`](#sharing-one-vm-between-pi-sessions) keeps the VM up.
 
 ```json
 {
@@ -139,7 +145,7 @@ Configuration is loaded when the VM starts. Each lower directory is mounted read
 
 ## Prepared images: guest packages
 
-Packages installed with `apk add` live on the temporary root disk, so they are gone after a shutdown or `/reload`. To have them in every session, declare them in `gondolin.json`:
+Packages installed with `apk add` live on the temporary root disk, so they are gone once the VM closes: after a shutdown, or a `/reload` that does not keep it up (`keepVmAlive`). To have them in every session, declare them in `gondolin.json`:
 
 ```json
 {
@@ -163,7 +169,7 @@ Packages installed with `apk add` live on the temporary root disk, so they are g
 
 ### The cache
 
-Images live in `~/.cache/pi-ironbox` (`$XDG_CACHE_HOME/pi-ironbox` when that variable is set): one directory per image below `images/`, the build log below `logs/`, and `locks/` and `staging/` while builds run. An image's key is the SHA-256 of its build inputs: the target architecture, the Gondolin version, and the resolved build configuration. A change to any of them selects a new image and leaves the previous one in place; delete its directory to reclaim the space.
+Images live in `~/.cache/pi-ironbox` (`$XDG_CACHE_HOME/pi-ironbox` when that variable is set): one directory per image below `images/`, the build log below `logs/`, and `locks/` and `staging/` while builds run. With `keepVmAlive`, `registry/` holds one entry per shared VM, naming the process that keeps it. An image's key is the SHA-256 of its build inputs: the target architecture, the Gondolin version, and the resolved build configuration. A change to any of them selects a new image and leaves the previous one in place; delete its directory to reclaim the space.
 
 Several Pi sessions can start at once. A lock file per image leaves one build at a time; the other sessions wait for it and reuse its result. A lock left behind by a process that died is taken over. A lock that a live process holds for more than 30 minutes produces an error naming the lock file to remove.
 
@@ -201,6 +207,28 @@ Gondolin keeps downloaded packages in `~/.cache/gondolin/build`, so rebuilds and
 - A matching cache key means the same inputs, not the same bytes. Alpine's repositories move and Gondolin refreshes its package index after a day, so two builds of one configuration can differ. A cached image stays exactly as built until it is rebuilt.
 - An image selected with `image` is booted as is. It is the guest system, so use images you trust as you trust Gondolin's default.
 
+## Sharing one VM between Pi sessions
+
+Booting a VM takes a few seconds, and a second Pi started in the same directory boots another. With `keepVmAlive`, the Pi processes that work in the same directory with the same configuration share one VM instead:
+
+```json
+{
+  "keepVmAlive": true
+}
+```
+
+- The first process that needs the VM boots it and keeps it: the owner. A later process attaches to it over Gondolin's session IPC and uses it without booting, building an image, or preparing anything: a joiner. The status line reports when a process waits for another that is still starting the VM.
+- The VM lives as long as its owner. A joiner that quits only detaches from it. When the owner quits or dies, the VM goes with it: calls in flight in joiners fail, and the next command in each joiner boots a VM of its own, which later processes then join.
+- `/reload`, `/new`, `/resume`, and `/fork` replace Pi's extension runtime within the same process. The VM is kept across them and taken over by the next runtime, so nothing is booted again. When the configuration or the working directory changed in the meantime, the kept VM is closed and a new one is booted.
+- A VM is shared for what it was booted from: the working directory, the read-only mounts, overlays, `rootfsSize`, and the image selection. Processes whose configuration differs keep a VM of their own.
+- Processes that start at once race safely: one boots while the others wait for it and join. An owner that crashed leaves its registry entry behind; the next process takes the entry over and boots.
+
+The configured mounts behave as in the owner's VM. Every process serves the workspace, the read-only directories, and the overlay lower layers from the host itself, read-only ones refusing writes as before. Everything else in the guest, such as its system files, `/tmp`, and an overlay's merged view, is reached through shell commands run in the owner's VM, so all processes observe the same guest: a file one of them writes under `/tmp` or an overlay is there for the others.
+
+Because the guest is shared, so is everything in it: files written outside `/workspace`, packages installed with `apk add`, background processes, and the network are common to all joined sessions. `/gondolin` reports that sharing is on. `/gondolin image rebuild` in a joiner boots a VM of its own from the rebuilt image and registers it for later processes; the previous owner keeps its VM until it quits.
+
+The registry that names each owner lives in `registry/` below the cache directory. Entries of processes that died are removed by the next process that starts.
+
 ## VM disk and Python builds
 
 The extension uses an **8 GB copy-on-write root disk** by default, rather than the small base image's original capacity. Set `rootfsSize` in `gondolin.json` to change it, for example `"16G"` or `"8192M"`. Values must be positive integer strings, optionally followed by `K`, `M`, `G`, or `T` (powers of 1024); a string without a suffix is a byte count. This is a minimum virtual disk size, not an upfront allocation of that much host storage.
@@ -215,7 +243,7 @@ python3 -m venv /workspace/.venv-gondolin
 /workspace/.venv-gondolin/bin/python -m pip install --no-cache-dir graphifyy
 ```
 
-Virtual environment contains Alpine Linux packages; do not reuse your host's `.venv`. The root disk, installed build tools, and disk-backed temporary files are discarded when the VM closes, including on `/reload`. Files under `/workspace`, including `.venv-gondolin`, remain on the host. Install required system packages again after restarting the VM, unless they are declared in `provision.packages`.
+Virtual environment contains Alpine Linux packages; do not reuse your host's `.venv`. The root disk, installed build tools, and disk-backed temporary files are discarded when the VM closes, including on `/reload` unless [`keepVmAlive`](#sharing-one-vm-between-pi-sessions) keeps the VM up. Files under `/workspace`, including `.venv-gondolin`, remain on the host. Install required system packages again after restarting the VM, unless they are declared in `provision.packages`.
 
 `/gondolin` shows the configured root disk size and temporary-directory policy. Restart Pi or use `/reload` for a changed size or for newly declared packages to take effect; the latter builds an image first.
 
@@ -245,6 +273,8 @@ Shell operations forward the environment supplied by Pi, except for `TMPDIR`. Do
 
 Overlays protect the host from modification, not from disclosure. Everything in a lower directory, including cached private artifacts, becomes readable inside the VM. Overlapping configuration can expose sensitive files independently of an overlay: a read-only mount of `~/.m2` exposes `settings.xml` even when the overlay only covers `~/.m2/repository`, and a lower directory inside the workspace is also reachable through `/workspace`. Overlays, like read-only mounts, can only be configured globally; projects cannot grant themselves additional host access.
 
+With [`keepVmAlive`](#sharing-one-vm-between-pi-sessions), every joined Pi session shares one guest with its owner, so nothing in the guest is private between them, and each session acts with the permissions of the user that started it.
+
 [Preparing images](#prepared-images-guest-packages) and selecting one run outside the guest sandbox. `provision.packages` names packages for Gondolin's builder to download and extract on the host; no host files, environment variables, or scripts go into the image, but the build uses the host's network and tooling. `image` boots a directory or store image you name; it is the guest system, so use images you trust. Both settings are global: a project can neither declare packages nor choose an image, and nothing is built or downloaded unless the global configuration asks for it.
 
 ## Development
@@ -262,7 +292,7 @@ npm pack --dry-run --ignore-scripts
 Suites that need privileges, a hypervisor, or build tools are skipped by default:
 
 - `PI_IRONBOX_MOUNT_TESTS=1` mounts real OverlayFS overlays with the guest initialization commands. It requires a root Linux process that may mount filesystems, for example a Gondolin guest or a privileged container.
-- `PI_IRONBOX_TEST_VM=1` boots real Gondolin VMs through the extension and verifies the overlay behavior end to end. It requires QEMU/KVM or libkrun on the host and downloads the guest image on first use.
+- `PI_IRONBOX_TEST_VM=1` boots real Gondolin VMs through the extension and verifies the overlay behavior and a second Pi process joining a kept VM end to end. It requires QEMU/KVM or libkrun on the host and downloads the guest image on first use.
 - `PI_IRONBOX_TEST_IMAGE_BUILD=1`, together with `PI_IRONBOX_TEST_VM=1`, also builds a real image with one small package through the extension: it is reused after a shutdown and its root filesystem is unchanged by session writes. It additionally needs the [build prerequisites](#build-prerequisites).
 
 To test a real VM manually, load the checkout from a disposable project with `pi -e /path/to/pi-ironbox`. Check `/gondolin`, `!pwd`, workspace writes, denied writes on an extra read-only mount, and that a file created through an overlay is gone after `/reload`. With `provision.packages` set, the first start builds an image; check its progress in the status line, `/gondolin image logs`, and that a declared command still works after `/reload` without reinstalling.
