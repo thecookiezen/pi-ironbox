@@ -135,6 +135,20 @@ describe("Gondolin mount configuration", () => {
 		await expect(loadGondolinMounts(workspace, configPath)).rejects.toThrow(configPath);
 	});
 
+	it("checks the sections in a fixed order, so several problems report the same first one", async () => {
+		const problems = { rootfsSize: "0G", image: 42, readOnlyPaths: ["relative"], overlays: {} };
+		const messages = [
+			"rootfsSize must be",
+			"image must be",
+			"Directory path must be absolute",
+			"overlays must be an array",
+		];
+		for (const [index, message] of messages.entries()) {
+			await writeFile(configPath, JSON.stringify(Object.fromEntries(Object.entries(problems).slice(index))));
+			await expect(loadGondolinMounts(workspace, configPath)).rejects.toThrow(message);
+		}
+	});
+
 	it("rejects missing directories and files instead of silently skipping mounts", async () => {
 		for (const directory of [path.join(root, "missing"), path.join(reference, "notes.txt")]) {
 			await writeFile(configPath, JSON.stringify({ readOnlyPaths: [directory] }));
@@ -303,6 +317,36 @@ describe("Gondolin mount configuration", () => {
 			await mkdir(incomplete);
 			await writeFile(configPath, JSON.stringify({ image: incomplete }));
 			await expect(loadGondolinMounts(workspace, configPath)).rejects.toThrow(`Missing guest assets in ${incomplete}`);
+		});
+	});
+
+	describe("keepVmAlive", () => {
+		it("is off when the configuration is absent, empty, or says so", async () => {
+			for (const config of [undefined, {}, { keepVmAlive: false }, { readOnlyPaths: [reference] }]) {
+				if (config) await writeFile(configPath, JSON.stringify(config));
+				expect((await loadGondolinMounts(workspace, configPath)).keepVmAlive).toBe(false);
+			}
+		});
+
+		it('reads "keepVmAlive": true beside the other settings', async () => {
+			await writeFile(configPath, JSON.stringify({ keepVmAlive: true, readOnlyPaths: [reference] }));
+			const result = await loadGondolinMounts(workspace, configPath);
+			expect(result.keepVmAlive).toBe(true);
+			expect(result.readOnlyPaths).toEqual([reference]);
+		});
+
+		it.each([
+			'{"keepVmAlive":"true"}',
+			'{"keepVmAlive":"yes"}',
+			'{"keepVmAlive":1}',
+			'{"keepVmAlive":null}',
+			'{"keepVmAlive":{}}',
+		])("rejects a keepVmAlive that is not a boolean: %s", async (content) => {
+			await writeFile(configPath, content);
+			await expect(loadGondolinMounts(workspace, configPath)).rejects.toThrow(
+				`Invalid Gondolin configuration ${configPath}`,
+			);
+			await expect(loadGondolinMounts(workspace, configPath)).rejects.toThrow("keepVmAlive must be a boolean");
 		});
 	});
 
