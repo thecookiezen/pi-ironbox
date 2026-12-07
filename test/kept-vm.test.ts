@@ -11,8 +11,10 @@ import path from "node:path";
 import type { VM, VMOptions } from "@earendil-works/gondolin";
 import type {
 	ExtensionAPI,
+	ExtensionCommandContext,
 	ExtensionContext,
 	ExtensionToolContext,
+	RegisteredCommand,
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -38,6 +40,8 @@ type PiProcess = {
 	start(reason: SessionStartReason): Promise<void>;
 	shutdown(reason: SessionShutdownReason): Promise<void>;
 	execute(name: string, params: Record<string, unknown>): Promise<ToolResult>;
+	/** Runs `/gondolin` and returns what it told the user. */
+	gondolin(): Promise<string>;
 	/** Makes the VM's file reads wait until the returned function is called. */
 	holdReads(): () => void;
 	/** How many file reads reached the VM so far. */
@@ -115,13 +119,16 @@ describe("a VM kept alive with keepVmAlive", () => {
 			options.createVm ?? vi.fn(async (_options: VMOptions) => ({ ...io, close: guest.close }) as unknown as VM);
 		const tools = new Map<string, ToolDefinition>();
 		const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void>> = {};
+		let command: Omit<RegisteredCommand, "sourceInfo"> | undefined;
 		const image = fakeSelectImage();
 		const ui = { notify: vi.fn(), setStatus: vi.fn(), theme: { fg: vi.fn((_tone: string, text: string) => text) } };
 		createExtension({ createVm, selectImage: image.selectImage, acquireVm: peers.acquireVm })({
 			registerTool: (tool: ToolDefinition) => {
 				tools.set(tool.name, tool);
 			},
-			registerCommand: () => {},
+			registerCommand: (name: string, registered: Omit<RegisteredCommand, "name" | "sourceInfo">) => {
+				command = { name, ...registered };
+			},
 			on: (event: string, handler: unknown) => {
 				handlers[event] = handler as (event: unknown, ctx: unknown) => Promise<void>;
 				return () => {};
@@ -137,6 +144,13 @@ describe("a VM kept alive with keepVmAlive", () => {
 			createVm,
 			guest,
 			image,
+			gondolin: async () => {
+				const before = ui.notify.mock.calls.length;
+				await command?.handler("", context() as unknown as ExtensionCommandContext);
+				const text = vi.mocked(ui.notify).mock.calls.slice(before).at(-1)?.[0];
+				if (typeof text !== "string") throw new Error("/gondolin told the user nothing");
+				return text;
+			},
 			statuses: () => vi.mocked(ui.theme.fg).mock.calls.map(([tone, text]) => [text, tone]),
 			notices: () => vi.mocked(ui.notify).mock.calls.map(([text, level]) => [text, level] as [string, string]),
 			start: (reason) => lifecycle("session_start", reason),
@@ -238,6 +252,25 @@ describe("a VM kept alive with keepVmAlive", () => {
 		expect(text(await joiner.execute("read", { path: "src/app.ts" }))).toBe("project source");
 		expect(owner.guest.timeline).toContain("fs:readFile /workspace/src/app.ts");
 		expect(joiner.notices().at(-1)?.[0]).toContain("Gondolin VM ready.");
+		await joiner.shutdown("quit");
+		await owner.shutdown("quit");
+	});
+
+	it("has /gondolin report the kept VM's image to a joiner as its owner established it, confirming nothing itself", async () => {
+		await writeConfig({ keepVmAlive: true, provision: { packages: ["git"] } });
+		const owner = await piProcess("vm-a", { guest: { installedDb: apkInstalledDb("bash", "git") } });
+		await owner.start("startup");
+		expect(await owner.gondolin()).toContain("Image: /fake-cache/images/git (");
+
+		const joiner = await piProcess("vm-b");
+		await joiner.start("startup");
+		expect(joiner.createVm).not.toHaveBeenCalled();
+		// The joiner built and confirmed nothing, so it has nothing of its own to go by; what it shows is what its
+		// owner established, as the registry entry it joined through tells it.
+		expect(joiner.image.calls).toEqual([]);
+		const report = await joiner.gondolin();
+		expect(report).toContain(`Image: /fake-cache/images/git (`);
+		expect(report).not.toContain("not prepared");
 		await joiner.shutdown("quit");
 		await owner.shutdown("quit");
 	});

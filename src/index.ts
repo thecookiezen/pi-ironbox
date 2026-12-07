@@ -1,16 +1,17 @@
-/**
+/*
  * Route Pi's tools and shell commands through a Gondolin micro-VM.
  * The host working directory is writable at /workspace; additional mounts
  * from the global gondolin.json configuration are read-only, and overlays
  * expose host directories through writable views whose changes stay in the VM.
+ * With keepVmAlive set, Pi processes in the same directory share one VM.
  *
  * This file is the Pi wiring: Pi's tools over the files of the Session's Guest, the /gondolin command, and the
  * lifecycle events. The Guest's lifecycle is session.ts; its files are guest.ts; its image is provisioning.ts,
- * whose outcome /gondolin only reports.
+ * whose outcome /gondolin only reports; which process boots the VM and which joins it is peers.ts.
  */
 
 import path from "node:path";
-import { VM, type VMOptions } from "@earendil-works/gondolin";
+import { connectToSession, findSession, type VM, type VMOptions } from "@earendil-works/gondolin";
 import type { ExtensionCommandContext, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import {
 	createBashTool,
@@ -26,7 +27,9 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { DEFAULT_FIND_LIMIT } from "./guest.ts";
+import { processVmFactory } from "./kept.ts";
 import { GUEST_WORKSPACE, loadGondolinMounts, type OverlayPlan } from "./mounts.ts";
+import { type AcquireVm, createPeers, vmRegistryDirectory } from "./peers.ts";
 import {
 	buildLogPath,
 	gondolinSelectImage,
@@ -38,10 +41,20 @@ import {
 } from "./provisioning.ts";
 import { createSession, NothingToRebuildError, type SessionReport } from "./session.ts";
 
-/** One line per overlay for /gondolin: the target, its host sources, and what writes do. */
-function describeOverlay(overlay: OverlayPlan): string {
+/** One line per overlay for /gondolin: the target, its host sources, and what becomes of writes. */
+function describeOverlay(overlay: OverlayPlan, keptAlive: boolean): string {
 	const sources = overlay.lowerLayers.map((layer) => layer.hostPath).join(", ");
-	return `Overlay ${overlay.name}: ${overlay.guestPath} ← read-only host ${sources}; writes are guest-only and discarded on shutdown or /reload`;
+	const lifetime = keptAlive
+		? "discarded when the VM closes, which /reload does not close"
+		: "discarded on shutdown or /reload";
+	return `Overlay ${overlay.name}: ${overlay.guestPath} ← read-only host ${sources}; writes are guest-only and ${lifetime}`;
+}
+
+/** The line /gondolin shows about other Pi processes using this VM, none unless `keepVmAlive` asks for it. */
+function describeKeptVm(keptAlive: boolean): string[] {
+	return keptAlive
+		? ["Kept VM: other Pi processes in this directory join it instead of booting one (keepVmAlive)"]
+		: [];
 }
 
 function describeImage(image: ImageSelection, outcome: ImageOutcome | undefined): string {
@@ -75,16 +88,27 @@ function createReporter(): { bind(ui: ExtensionContext["ui"] | undefined): void;
 }
 
 export type ExtensionDependencies = {
+	/**
+	 * Boots a VM. One function per Pi process, shared by every runtime of it: a runtime finds the VM its
+	 * predecessor kept for it through this factory.
+	 */
 	createVm: (options: VMOptions) => Promise<VM>;
 	selectImage: SelectImage;
+	/** Boots a VM or joins the one another Pi process keeps, as `keepVmAlive` asks; see peers.ts. */
+	acquireVm?: AcquireVm;
 };
 
 function productionDependencies(): ExtensionDependencies {
-	return { createVm: (options) => VM.create(options), selectImage: gondolinSelectImage };
+	return {
+		// Created once per process, so that a replaced runtime shares it with the runtime it replaces.
+		createVm: processVmFactory(),
+		selectImage: gondolinSelectImage,
+		acquireVm: createPeers({ registryDir: vmRegistryDirectory(), gondolin: { findSession, connectToSession } }).acquire,
+	};
 }
 
 export function createExtension(deps: ExtensionDependencies): ExtensionFactory {
-	const { createVm, selectImage } = deps;
+	const { createVm, selectImage, acquireVm } = deps;
 	return (pi) => {
 		const localCwd = process.cwd();
 		const localRead = createReadTool(localCwd);
@@ -100,6 +124,7 @@ export function createExtension(deps: ExtensionDependencies): ExtensionFactory {
 		const session = createSession({
 			createVm,
 			selectImage,
+			acquireVm,
 			loadPlan: () => loadGondolinMounts(localCwd, configPath),
 			report,
 			workspacePath: localCwd,
@@ -147,9 +172,10 @@ export function createExtension(deps: ExtensionDependencies): ExtensionFactory {
 			await session.guest();
 		});
 
-		pi.on("session_shutdown", async (_event, ctx) => {
+		pi.on("session_shutdown", async (event, ctx) => {
 			bindUi(ctx.ui);
-			await session.shutdown();
+			// A runtime Pi replaces leaves its Guest's VM to its successor when the VM is kept alive.
+			await session.shutdown(event?.reason);
 		});
 
 		pi.registerCommand("gondolin", {
@@ -177,10 +203,11 @@ export function createExtension(deps: ExtensionDependencies): ExtensionFactory {
 						describeImage(image, imageOutcome),
 						`Temporary files: /tmp (disk-backed)`,
 						...running.plan.readOnlyPaths.map((directory) => `Read-only mount: ${directory}`),
-						...running.plan.overlays.map(describeOverlay),
+						...running.plan.overlays.map((overlay) => describeOverlay(overlay, running.plan.keepVmAlive)),
 						...(running.plan.overlays.length
 							? ["Overlay sources are readable by the agent; read-only prevents host changes, not disclosure"]
 							: []),
+						...describeKeptVm(running.plan.keepVmAlive),
 						`Shell: ${running.shell}`,
 					].join("\n"),
 					"info",

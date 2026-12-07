@@ -511,12 +511,11 @@ function resolveBuildConfig(target: ProvisionTarget, packages: readonly string[]
 }
 
 function computeCacheKey(target: ProvisionTarget, config: BuildConfig): string {
-	return createHash("sha256")
-		.update(JSON.stringify({ target, config }, (_key, value: unknown) => sortedKeys(value)))
-		.digest("hex");
+	return createHash("sha256").update(JSON.stringify({ target, config }, sortedKeys)).digest("hex");
 }
 
-function sortedKeys(value: unknown): unknown {
+/** A `JSON.stringify` replacer that sorts object keys, so that the same data always has the same text. */
+export function sortedKeys(_key: string, value: unknown): unknown {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
 	return Object.fromEntries(
 		Object.entries(value).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),

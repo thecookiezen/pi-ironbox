@@ -11,36 +11,15 @@
 import type { connectToSession, IpcClientCallbacks, SessionEntry, VM } from "@earendil-works/gondolin";
 import { expect, vi } from "vitest";
 import type { GuestIo } from "../src/guest.ts";
-import type { GondolinMounts } from "../src/mounts.ts";
+import { type AcquiredVm, type AcquireVmRequest, planIdentity } from "../src/peers.ts";
+import type { ImageOutcome } from "../src/provisioning.ts";
 import { recordingGuest } from "./guest-fixture.ts";
 
-/** What the wiring asks for: a VM for this workspace, booted from this plan. */
-export type AcquireVmRequest = { workspacePath: string; plan: GondolinMounts };
-
-/**
- * What `acquireVm` hands back: this process's own VM, or one another Pi process keeps for the workspace. A
- * joined VM's `close` only detaches from it. The files and the shell are reachable as `GuestIo` defines them.
- */
-export type AcquiredVm = GuestIo & {
-	close(): Promise<void>;
-	/** Settles once the VM is no longer reachable, because the process keeping it exited. */
-	lost: Promise<unknown>;
-};
+// The registry's request and handle are the production ones: a fake that shaped them differently would pass
+// where the real seam fails.
+export type { AcquiredVm, AcquireVmRequest, planIdentity };
 
 export type AcquireVm = (request: AcquireVmRequest, boot: () => Promise<VM>) => Promise<AcquiredVm>;
-
-/**
- * What a VM is booted for, as far as sharing it goes: the workspace and every part of the plan but the provider
- * instances, which each process builds for itself.
- */
-export function planIdentity(request: AcquireVmRequest): string {
-	const { mounts: _mounts, ...plan } = request.plan;
-	const sorted = (_key: string, value: unknown) =>
-		value !== null && typeof value === "object" && !Array.isArray(value)
-			? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right)))
-			: value;
-	return JSON.stringify({ workspacePath: request.workspacePath, plan }, sorted);
-}
 
 /** Polls `condition` until it holds, so that a test waits for what it expects instead of a fixed time. */
 export async function until(condition: () => boolean): Promise<void> {
@@ -93,7 +72,7 @@ function rejected<T>(error: Error): Promise<T> {
 
 /** The registry and the election, in memory: who boots, who joins, and what a crash leaves. */
 export function fakeAcquireVm() {
-	type Kept = { identity: string; vm: VM; gone: Promise<void>; end(): void };
+	type Kept = { identity: string; vm: VM; imageOutcome?: ImageOutcome; gone: Promise<void>; end(): void };
 	let kept: Kept | undefined;
 	/** Every close of a joined handle: a joiner detaches and leaves the VM to its owner. */
 	const detached = vi.fn();
@@ -103,10 +82,13 @@ export function fakeAcquireVm() {
 	const acquireVm = vi.fn<AcquireVm>(async (request, boot) => {
 		if (kept?.identity === planIdentity(request)) return joined(kept);
 		const vm = await boot();
+		// Read after the boot, as the real registry writes its entry: a prepared image is confirmed in the VM.
+		const imageOutcome = request.describeImage?.();
 		let end!: () => void;
 		kept = {
 			identity: planIdentity(request),
 			vm,
+			imageOutcome,
 			gone: new Promise<void>((resolve) => {
 				end = resolve;
 			}),
@@ -117,6 +99,7 @@ export function fakeAcquireVm() {
 			fs: vm.fs,
 			exec: vm.exec,
 			lost: never,
+			imageOutcome,
 			close: async () => {
 				// Withdrawn before the VM goes, so that the next process boots instead of joining a closing VM.
 				if (kept?.vm === vm) kept = undefined;
@@ -158,6 +141,7 @@ export function fakeAcquireVm() {
 				});
 			},
 			lost: target.gone,
+			imageOutcome: target.imageOutcome,
 			close: async () => {
 				detached();
 			},
