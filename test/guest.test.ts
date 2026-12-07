@@ -17,6 +17,7 @@ const plan = (overrides: Partial<GondolinMounts> = {}): GondolinMounts => ({
 	rootfsSize: "8G",
 	overlays: [],
 	image: { source: "default" },
+	keepVmAlive: false,
 	...overrides,
 });
 

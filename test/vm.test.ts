@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { VM } from "@earendil-works/gondolin";
+import { connectToSession, findSession, VM } from "@earendil-works/gondolin";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -16,7 +16,9 @@ import type {
 	ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import gondolinExtension from "../src/index.ts";
+import gondolinExtension, { createExtension } from "../src/index.ts";
+import { createPeers } from "../src/peers.ts";
+import { gondolinSelectImage } from "../src/provisioning.ts";
 import { expectedOverlayScenario, overlayScenarioCommand, parseOverlayScenario } from "./overlay-scenario.ts";
 
 const TARGET = "/root/.m2/repository";
@@ -152,6 +154,99 @@ describe.runIf(process.env.PI_IRONBOX_TEST_VM === "1")("overlays in a real Gondo
 			);
 			expect(created).toHaveLength(1);
 			await expect(created[0].exec(["/bin/true"])).rejects.toThrow("closed");
+		},
+		BOOT_TIMEOUT,
+	);
+
+	// A second Pi process using the VM the first one keeps, over Gondolin's real session IPC and a real registry.
+	// Only a real guest shows that a joiner's file tools reach guest paths through shell commands that work there.
+	it.runIf(process.env.PI_IRONBOX_TEST_VM === "1")(
+		"a later Pi process joins the VM the first one keeps: its tools reach the same guest, and the VM lives as long as its owner",
+		async () => {
+			await writeFile(
+				path.join(root, "gondolin.json"),
+				JSON.stringify({
+					keepVmAlive: true,
+					overlays: [{ name: "maven-cache", lowerPaths: [repository], guestPath: TARGET }],
+				}),
+			);
+			const registryDir = path.join(root, "registry");
+			/** A Pi process in the workspace: the extension over the spied VM factory and the real peers. */
+			const load = async () => {
+				const peers = createPeers({ registryDir, gondolin: { connectToSession, findSession } });
+				const tools = new Map<string, ToolDefinition>();
+				const handlers: Record<string, (event: unknown, ctx: unknown) => Promise<void>> = {};
+				createExtension({
+					createVm: (options) => VM.create(options),
+					selectImage: gondolinSelectImage,
+					acquireVm: peers.acquire,
+				})({
+					registerTool: (tool: ToolDefinition) => {
+						tools.set(tool.name, tool);
+					},
+					registerCommand: () => {},
+					on: (event: string, handler: unknown) => {
+						handlers[event] = handler as (event: unknown, ctx: unknown) => Promise<void>;
+						return () => {};
+					},
+				} as unknown as ExtensionAPI);
+				const context = () =>
+					({
+						ui: { notify: vi.fn(), setStatus: vi.fn(), theme: { fg: (_color: string, value: string) => value } },
+					}) as unknown as ExtensionContext;
+				return {
+					start: async () => {
+						const handler = handlers.session_start as (event: unknown, ctx: ExtensionContext) => Promise<void>;
+						await handler({ type: "session_start", reason: "startup" }, context());
+					},
+					shutdown: async () => {
+						const handler = handlers.session_shutdown as (event: unknown, ctx: ExtensionContext) => Promise<void>;
+						await handler({ type: "session_shutdown", reason: "quit" }, context());
+					},
+					execute: (name: string, params: Record<string, unknown>) =>
+						tools
+							.get(name)!
+							.execute("test-call", params, undefined, undefined, context() as unknown as ExtensionToolContext),
+				};
+			};
+			const owner = await load();
+			await owner.start();
+			expect(created).toHaveLength(1);
+			const library = `${TARGET}/org/example/lib.jar`;
+
+			const joiner = await load();
+			await joiner.start();
+			// Nothing was booted for the joiner.
+			expect(created).toHaveLength(1);
+
+			// Guest paths: the joiner reads what the owner's VM holds, through commands run in that guest.
+			const release = text(await joiner.execute("read", { path: "/etc/alpine-release" }));
+			expect(release).toMatch(/^\d+\.\d+\.\d+\n?$/);
+			expect(await created[0].fs.readFile("/etc/alpine-release", { encoding: "utf8" })).toBe(release);
+			// The overlay's merged view exists in the guest alone: host files show through it, and a write made by
+			// the joiner stays in the guest, where the owner sees it and the host does not.
+			expect(text(await joiner.execute("read", { path: library }))).toBe("artifact");
+			expect(text(await joiner.execute("ls", { path: TARGET }))).toBe("org/");
+			await joiner.execute("write", { path: `${TARGET}/NEW.txt`, content: "written by the joiner" });
+			expect(text(await owner.execute("ls", { path: TARGET }))).toBe("NEW.txt\norg/");
+			expect((await readdir(repository)).sort()).toEqual(["org"]);
+			// Shell commands run in that guest too.
+			expect(
+				text(await joiner.execute("bash", { command: "echo from-joiner > /tmp/joined.txt && cat /tmp/joined.txt" })),
+			).toContain("from-joiner");
+			expect(text(await owner.execute("read", { path: "/tmp/joined.txt" }))).toContain("from-joiner");
+
+			// The joiner leaving changes nothing for the owner. The owner leaving ends the VM, with nothing left to
+			// join: the next process boots its own.
+			await joiner.shutdown();
+			expect(text(await owner.execute("read", { path: "/tmp/joined.txt" }))).toContain("from-joiner");
+			await owner.shutdown();
+			await expect(created[0].exec(["/bin/true"])).rejects.toThrow("closed");
+			const late = await load();
+			await late.start();
+			expect(created).toHaveLength(2);
+			await expect(late.execute("read", { path: "/tmp/joined.txt" })).rejects.toThrow();
+			await late.shutdown();
 		},
 		BOOT_TIMEOUT,
 	);
